@@ -58,6 +58,11 @@ npm start            # http://localhost:4600
    repository, base branch and description, and optionally per-task models and the maximum number of
    review rounds / test runs. Or collect work on the **To-do** page and send it to the manager when it is
    ready (see [To-do list](#to-do-list-send-work-to-the-manager)).
+5. **Tasks**: the **Tasks** page lists every task with its live progress. Filter it by state (**All**,
+   **Active**, **Needs input**, **Completed**, **Failed / stopped**), **search** it by name, ID (`T-7` finds
+   T-007), repository, branch, task type, to-do or pull request (`#12`) - a task matches when it contains
+   every word; press `/` to jump to the search box and Esc to clear it - and **sort** it by ID, last update
+   or name, either way round (newest ID first by default; the browser remembers your choice).
 
 ### Updating the hub
 

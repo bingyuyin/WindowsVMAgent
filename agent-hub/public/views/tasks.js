@@ -25,6 +25,60 @@ const FILTERS = [
 ];
 
 let currentFilter = "all";
+/** The search, kept while the user opens a task and comes back (like the filter). */
+let currentQuery = "";
+
+const SORT_KEY = "agent-hub.tasks-sort";
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const byId = (a, b) => collator.compare(a.id, b.id);
+const byTime = (a = "", b = "") => (a < b ? -1 : a > b ? 1 : 0);
+/** Each order with its reverse; ties go by ID. IDs compare by number, so T-1000 comes after T-999. */
+const SORTS = [
+  { id: "id-desc", label: "ID: newest first", compare: (a, b) => byId(b, a) },
+  { id: "id-asc", label: "ID: oldest first", compare: byId },
+  { id: "updated-desc", label: "Last updated: newest first", compare: (a, b) => byTime(b.updatedAt, a.updatedAt) || byId(b, a) },
+  { id: "updated-asc", label: "Last updated: oldest first", compare: (a, b) => byTime(a.updatedAt, b.updatedAt) || byId(a, b) },
+  { id: "name-asc", label: "Name: A to Z", compare: (a, b) => collator.compare(a.title ?? "", b.title ?? "") || byId(a, b) },
+  { id: "name-desc", label: "Name: Z to A", compare: (a, b) => collator.compare(b.title ?? "", a.title ?? "") || byId(b, a) },
+];
+
+function loadSort() {
+  try {
+    const saved = localStorage.getItem(SORT_KEY);
+    return SORTS.some((sort) => sort.id === saved) ? saved : SORTS[0].id;
+  } catch {
+    return SORTS[0].id;
+  }
+}
+
+/** The words of a search: a task matches when it contains every one of them, in any order and case. */
+const searchTerms = (query) => query.toLowerCase().split(/\s+/).filter(Boolean);
+
+/** What a task can be found by: its ID (also without the zeros, T-7 for T-007), name, repository, type, branches, to-do and pull requests. */
+function searchText(task) {
+  return [
+    task.id,
+    task.id.replace(/^([A-Za-z]+-)0+(?=\d)/, "$1"),
+    task.title,
+    task.repoName,
+    KIND_LABELS[task.kind],
+    task.branch,
+    task.baseRef,
+    task.todoId,
+    task.review?.target,
+    task.plan?.review?.target,
+    task.review?.pullRequest ? `#${task.review.pullRequest.number}` : null,
+    task.pullRequest?.number ? `#${task.pullRequest.number}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+}
+
+const matchesSearch = (task, terms) => {
+  const text = searchText(task);
+  return terms.every((term) => text.includes(term));
+};
 
 /** Compact stage/round pipeline: one pill per stage, one dot per review round (or test run). */
 export function pipelineMini(task) {
@@ -80,6 +134,46 @@ export function tasksView(root) {
   const list = h("div", { class: "task-list" });
   const parallel = parallelControl();
   const load = h("span", { class: "muted small" });
+  let sortId = loadSort();
+  const search = h("input", {
+    class: "input task-search",
+    type: "search",
+    value: currentQuery,
+    placeholder: "Search name, ID, repo, branch…",
+    title: "Search by name, ID, repository, branch, task type, to-do or pull request (#12). Press / to search, Esc to clear.",
+    "aria-label": "Search tasks",
+    autocomplete: "off",
+    spellcheck: "false",
+    oninput: () => {
+      currentQuery = search.value;
+      render();
+    },
+    onkeydown: (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (search.value) clearSearch();
+      else search.blur();
+    },
+  });
+  const sortSelect = h(
+    "select",
+    {
+      class: "input task-sort",
+      "aria-label": "Sort tasks",
+      onchange: () => {
+        sortId = sortSelect.value;
+        try {
+          localStorage.setItem(SORT_KEY, sortId);
+        } catch {
+          // Storage may be unavailable; the order then lasts for this page only.
+        }
+        render();
+      },
+    },
+    SORTS.map((sort) => h("option", { value: sort.id }, sort.label)),
+  );
+  sortSelect.value = sortId;
+  const tools = h("div", { class: "tasks-tools" }, search, h("label", { class: "tasks-sort" }, h("span", { class: "muted small" }, "Sort"), sortSelect));
   root.append(
     h(
       "div",
@@ -92,9 +186,28 @@ export function tasksView(root) {
       ),
       h("div", { class: "page-actions" }, h("div", { class: "parallel-box" }, parallel.el, load), h("a", { class: "btn btn-primary", href: "#/tasks/new" }, "+ New task")),
     ),
-    filterBar,
+    h("div", { class: "tasks-toolbar" }, filterBar, tools),
     list,
   );
+
+  function clearSearch() {
+    search.value = "";
+    currentQuery = "";
+    render();
+    search.focus();
+  }
+
+  // "/" jumps to the search box, unless the user is typing somewhere or a dialog is open.
+  const onKey = (event) => {
+    if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+    const target = event.target;
+    if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+    if (document.querySelector(".modal-overlay") || tools.hidden) return;
+    event.preventDefault();
+    search.focus();
+    search.select();
+  };
+  document.addEventListener("keydown", onKey);
 
   function renderLoad() {
     const tasks = [...state.tasks.values()];
@@ -105,11 +218,15 @@ export function tasksView(root) {
 
   function render() {
     renderLoad();
-    const tasks = [...state.tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const tasks = [...state.tasks.values()];
+    const terms = searchTerms(currentQuery);
+    // The counts follow the search, so they show where its matches are.
+    const found = terms.length ? tasks.filter((task) => matchesSearch(task, terms)) : tasks;
+    tools.hidden = !tasks.length && !terms.length;
     setContent(
       filterBar,
       FILTERS.map((filter) => {
-        const count = tasks.filter(filter.test).length;
+        const count = found.filter(filter.test).length;
         return h(
           "button",
           {
@@ -146,9 +263,19 @@ export function tasksView(root) {
       return;
     }
     const filter = FILTERS.find((candidate) => candidate.id === currentFilter) ?? FILTERS[0];
-    const visible = tasks.filter(filter.test);
+    const visible = found.filter(filter.test).sort((SORTS.find((sort) => sort.id === sortId) ?? SORTS[0]).compare);
     if (!visible.length) {
-      setContent(list, h("div", { class: "empty muted" }, "No tasks match this filter."));
+      setContent(
+        list,
+        terms.length
+          ? h(
+              "div",
+              { class: "empty muted" },
+              `No tasks match “${currentQuery.trim()}”${filter.id === "all" ? "" : ` in ${filter.label}`}. `,
+              h("button", { class: "btn-link", type: "button", onclick: clearSearch }, "Clear search"),
+            )
+          : h("div", { class: "empty muted" }, "No tasks match this filter."),
+      );
       return;
     }
     setContent(list, visible.map(taskCard));
@@ -163,6 +290,7 @@ export function tasksView(root) {
   return () => {
     unsubscribe();
     clearInterval(ticker);
+    document.removeEventListener("keydown", onKey);
   };
 }
 
