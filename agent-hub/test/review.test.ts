@@ -681,6 +681,53 @@ describe("change requests to a code review", () => {
     }
   });
 
+  test("a change request queued while the reviewers work goes to them once the review is finished", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const script = agreeingReview();
+    script["lead-reviewer"][0] = steps(() => gate, script["lead-reviewer"][0]!);
+    script["lead-reviewer"].push(
+      submitFinal(
+        [{ id: "R1", sources: ["L1", "P1"], severity: "major", file: "greet.js", line: 2, body: "Handle a missing name: `'Hello ' + name` prints 'Hello undefined'." }],
+        [{ comment_id: "R2", reason: "U1: the README is out of scope" }],
+        { request_responses: [{ request_id: "U1", status: "addressed", note: "Dropped R2." }] },
+      ),
+    );
+    script["peer-reviewer"].push(submitSignoff(true));
+    const h = createHarness(script);
+    try {
+      featureBranch(h, "feature/greet", { "greet.js": GREET });
+      const created = await h.runner.submit({ description: "", kind: "review", repoId: "sample", reviewTarget: "feature/greet" });
+      const id = created.id;
+      const task = h.store.getTask(id)!;
+      await waitFor(() => h.driver.prompts["lead-reviewer"]?.length === 1);
+      assert.throws(() => h.runner.queueChangeRequest(id, { request: "x", stage: "coding" }), /A code review has no stages/);
+      h.runner.queueChangeRequest(id, { request: "Leave the README out of the review" });
+      open();
+      await h.runner.idle();
+
+      assert.equal(task.status, "completed", String(task.error));
+      const request = task.changeRequests![0]!;
+      assert.deepEqual(
+        [request.routing, request.from, request.review?.status, request.review?.changes],
+        ["reviewers", "completed", "addressed", { added: [], revised: [], removed: ["R2"] }],
+      );
+      assert.ok(request.queuedAt, "it was queued while the review ran");
+      const revision = h.driver.prompts["lead-reviewer"]![3]!;
+      assert.match(revision, /They queued the changes below while it was still running, so first check what the review already covers\./);
+      assert.match(revision, /While the review was still running, the user queued changes to it \(they had not read the finished review yet\):\n\n### Change request U1\n\n> Leave the README out of the review/);
+      assert.deepEqual(
+        task.review!.curated!.map((comment) => [comment.id, comment.decision, comment.revision?.change ?? null]),
+        [
+          ["R1", "keep", null],
+          ["R2", "drop", "removed"],
+        ],
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("a revision that stopped is written again when the user changed the review meanwhile", async () => {
     const crash: Step = () => {
       throw new Error("Session disconnected while waiting for a response");

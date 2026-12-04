@@ -14,6 +14,7 @@ import type {
   Usage,
   Verdict,
 } from "../types.ts";
+import { truncate } from "../util.ts";
 
 export interface TaskSummary {
   id: string;
@@ -68,6 +69,8 @@ export interface TaskSummary {
   };
   peerReviewerModel?: string;
   needsInput: boolean;
+  /** A change request the user queued while the task runs (the start of its text). */
+  queuedRequest?: { text: string; queuedAt: string; updatedAt: string };
   error?: string;
   stages: Array<{
     kind: StageKind;
@@ -158,6 +161,9 @@ export function summarizeTask(task: Task): TaskSummary {
       : undefined,
     peerReviewerModel: task.peerReviewerModel,
     needsInput: Boolean(task.pendingInput),
+    ...(task.queuedRequest
+      ? { queuedRequest: { text: truncate(task.queuedRequest.text, 300), queuedAt: task.queuedRequest.queuedAt, updatedAt: task.queuedRequest.updatedAt } }
+      : {}),
     error: task.error,
     stages: task.stages.map((stage) => ({
       kind: stage.kind,

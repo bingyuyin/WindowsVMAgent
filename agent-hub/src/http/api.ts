@@ -189,9 +189,22 @@ export function createApiRouter(deps: ApiDeps): Router {
     runner.requestChanges(params.id!, {
       request: requireString(body, "request", 20_000),
       stage: optionalString(body, "stage", 40) || undefined,
-      rounds: body.rounds === undefined || body.rounds === null || body.rounds === "" ? undefined : Number(body.rounds),
+      rounds: optionalNumber(body.rounds),
     }),
   );
+
+  // One change request can wait while the task runs; the manager sends it when the run ends.
+  router.put("/api/tasks/:id/queued-request", ({ params, body }) =>
+    runner.queueChangeRequest(params.id!, {
+      request: requireString(body, "request", 20_000),
+      stage: optionalString(body, "stage", 40) || undefined,
+      rounds: optionalNumber(body.rounds),
+      version: optionalNumber(body.version),
+      queuedAt: optionalString(body, "queuedAt", 40),
+    }),
+  );
+  router.delete("/api/tasks/:id/queued-request", ({ params, body }) => runner.discardQueuedRequest(params.id!, { queuedAt: optionalString(body, "queuedAt", 40) }));
+  router.post("/api/tasks/:id/queued-request/send", ({ params }) => runner.sendQueuedRequest(params.id!));
 
   router.post("/api/tasks/:id/input", ({ params, body }) => {
     runner.answer(params.id!, requireString(body, "inputId", 100), requireString(body, "answer", 10_000));
@@ -305,6 +318,11 @@ function optionalString(body: Record<string, unknown>, key: string, maxLength: n
   if (typeof value !== "string") throw new HttpError(400, `'${key}' must be a string`);
   if (value.length > maxLength) throw new HttpError(400, `'${key}' is too long`);
   return value.trim() || undefined;
+}
+
+/** A number from the body, or undefined when it is absent or empty (the runner checks its range). */
+function optionalNumber(value: unknown): number | undefined {
+  return value === undefined || value === null || value === "" ? undefined : Number(value);
 }
 
 function intIn(value: unknown, min: number, max: number, key: string): number {

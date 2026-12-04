@@ -136,8 +136,14 @@ function latestRevision(task) {
 
 /** The same change requests (IDs), in any order. */
 const sameIds = (a = [], b = []) => a.length === b.length && a.every((value) => b.includes(value));
-/** "Request", or "Requests (3)" with the change requests made after it. */
-const requestsTabLabel = (task) => (task.changeRequests?.length ? `Requests (${task.changeRequests.length + 1})` : "Request");
+/** "Request", or "Requests (3)": the original request, the change requests after it and the one queued. */
+const requestsTabLabel = (task) => {
+  const later = (task.changeRequests?.length ?? 0) + (task.queuedRequest ? 1 : 0);
+  return later ? `Requests (${later + 1})` : "Request";
+};
+/** "requested 5m ago" - or, for a request the user queued while the task ran, "queued 20m ago while the task ran, sent 5m ago". */
+const requestedText = (request) =>
+  request.queuedAt ? `queued ${relTime(request.queuedAt)} while the task ran, sent ${relTime(request.requestedAt)}` : `requested ${relTime(request.requestedAt)}`;
 const REVISION_LABELS = { added: "new", revised: "changed", removed: "removed" };
 const roundsTabLabel = (task) => (task.stages.length && task.stages.every((stage) => stage.kind === "testing") ? "Test runs" : "Rounds");
 const EVENT_ICONS = {
@@ -219,6 +225,8 @@ export function taskDetailView(root, { params }) {
   let createPageUrl = null;
   // Text typed into the Request changes dialog, kept if the dialog is closed or the request fails.
   let requestDraft = "";
+  // The same for the queued request's dialog: { key: "new" or the version being edited, text }.
+  let queuedDraft = null;
   const deliveryHero = h("div", { class: "delivery" });
   const deliveryResult = h("div", { class: "delivery" });
 
@@ -227,6 +235,7 @@ export function taskDetailView(root, { params }) {
   const heroBox = h("div");
   const heroElapsed = h("span", { class: "muted small mono" });
   const inputBox = h("div");
+  const queuedBox = h("div");
   const planBox = h("div");
   const agentsBox = h("section", { class: "agents" });
   const pipelineBox = h("div");
@@ -251,6 +260,7 @@ export function taskDetailView(root, { params }) {
     h("div", { class: "detail-header" }, titleBox, metaBox),
     heroBox,
     inputBox,
+    queuedBox,
     planBox,
     agentsBox,
     pipelineBox,
@@ -355,6 +365,7 @@ export function taskDetailView(root, { params }) {
     renderMeta();
     renderHero();
     renderInput();
+    renderQueued();
     renderPlan();
     renderAgents();
     renderPipeline();
@@ -484,6 +495,23 @@ export function taskDetailView(root, { params }) {
     const status = statusInfo(task);
     const review = isCodeReviewTask(task);
     const actions = [];
+    if (RUNNING.includes(task.status)) {
+      actions.push(
+        h(
+          "button",
+          {
+            class: "btn",
+            title: task.queuedRequest
+              ? "Change or discard the change request waiting for this run to end"
+              : review
+                ? "The reviewers are at work: queue a change request, and the manager sends it to them when they finish"
+                : "The task is running: queue a change request, and the manager sends it when this run ends",
+            onclick: queueChanges,
+          },
+          task.queuedRequest ? "✎ Edit queued request" : "⏳ Queue a change request",
+        ),
+      );
+    }
     if (ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-danger-outline", onclick: cancelTask }, "Cancel"));
     if (["failed", "cancelled", "interrupted"].includes(task.status)) actions.push(h("button", { class: "btn btn-primary", onclick: () => retryTask(false) }, "Retry"));
     if (!review && task.status === "completed" && task.result && !task.result.approved) {
@@ -506,6 +534,7 @@ export function taskDetailView(root, { params }) {
     }
     if (!ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-ghost-danger", onclick: deleteTask }, "Delete"));
     const changes = task.changeRequests?.length ?? 0;
+    const queuedNote = task.queuedRequest ? " · 1 queued" : "";
     setContent(
       titleBox,
       h(
@@ -523,7 +552,7 @@ export function taskDetailView(root, { params }) {
         h(
           "button",
           { class: "btn-link requests-link", title: "What you asked for: the original request and every change request after it", onclick: () => selectTab("requests") },
-          changes ? `📝 Original request and ${changes} change request${changes === 1 ? "" : "s"}` : "📝 Original request",
+          changes ? `📝 Original request and ${changes} change request${changes === 1 ? "" : "s"}${queuedNote}` : `📝 Original request${queuedNote}`,
         ),
       ),
       h("div", { class: "detail-actions" }, actions),
@@ -1247,6 +1276,65 @@ export function taskDetailView(root, { params }) {
     );
   }
 
+  /** The change request the user queued while the task runs: what it asks, and when the manager sends it. */
+  function renderQueued() {
+    const queued = task.queuedRequest;
+    // The minute keeps "queued 5m ago" current as the task updates.
+    const signature = JSON.stringify([queued ?? null, task.status, task.changeRequests?.length ?? 0, Math.floor(Date.now() / 60_000)]);
+    if (signatures.queued === signature) return;
+    signatures.queued = signature;
+    if (!queued) {
+      setContent(queuedBox);
+      return;
+    }
+    setContent(
+      queuedBox,
+      h(
+        "section",
+        { class: `card queued-card${RUNNING.includes(task.status) ? "" : " queued-held"}` },
+        queuedHead(queued, true),
+        h("p", { class: "muted small queued-note" }, queuedNote()),
+        renderMarkdown(queued.text),
+      ),
+    );
+  }
+
+  /** The queued request's heading: who it goes to, when it was queued, and what can be done with it. */
+  function queuedHead(queued, title) {
+    const running = RUNNING.includes(task.status);
+    return h(
+      "div",
+      { class: "comment-head" },
+      chip(running ? "⏳ Queued" : "⏳ Queued · not sent", running ? "info" : "warning"),
+      title ? h("strong", {}, "Your next change request") : h("span", { class: "mono comment-id" }, "next"),
+      queued.stage ? chip(`${STAGE_LABELS[queued.stage]} stage`, "outline") : chip(isCodeReviewTask(task) ? "the reviewers" : "the manager decides", "outline"),
+      h("span", { class: "muted small", title: queued.queuedAt }, `queued ${relTime(queued.queuedAt)}${queued.version > 1 ? ` · edited ${relTime(queued.updatedAt)}` : ""}`),
+      h("span", { class: "spacer" }),
+      running ? null : h("button", { class: "btn btn-sm btn-primary", title: "Send it to the manager now, as the next change request", onclick: sendQueued }, "Send now"),
+      h("button", { class: "btn btn-sm", onclick: queueChanges }, "✎ Edit"),
+      h("button", { class: "btn btn-sm btn-ghost-danger", onclick: discardQueued }, "Discard"),
+    );
+  }
+
+  /** When the queued request goes to the manager, or why it waits. */
+  function queuedNote() {
+    const nextId = `U${(task.changeRequests?.length ?? 0) + 1}`;
+    if (RUNNING.includes(task.status)) {
+      return `When this run ends - finished or failed - the manager sends it as change request ${nextId}${
+        isCodeReviewTask(task) ? ": the reviewers then revise the review for it" : ", and re-evaluates the task for it"
+      }. Until then you can edit or discard it.`;
+    }
+    const why =
+      task.status === "cancelled"
+        ? "Not sent, as you cancelled the task"
+        : task.status === "interrupted"
+          ? "Not sent: the hub stopped while the task was running"
+          : task.status === "queued"
+            ? "The task waits to start"
+            : "Not sent, as you cancelled the task as its run ended";
+    return `${why}. It goes to the manager when the task's next run ends, or send it now${task.status === "queued" ? ": the task then starts with it" : ""}.`;
+  }
+
   function renderPipeline() {
     if (isCodeReviewTask(task)) {
       renderReviewPipeline();
@@ -1530,10 +1618,11 @@ export function taskDetailView(root, { params }) {
       stage.status,
       stage.rounds.flatMap((round) => (round.review?.comments ?? []).filter((comment) => /^U\d+$/.test(comment.id)).map((comment) => [round.n, comment.id, comment.status, comment.response])),
     ]);
-    const signature = JSON.stringify([task.title, task.description, task.kind, task.status, task.attempt, task.review?.target?.input, requests, answers]);
+    const signature = JSON.stringify([task.title, task.description, task.kind, task.status, task.attempt, task.review?.target?.input, requests, answers, task.queuedRequest ?? null]);
     if (!force && signatures.requests === signature) return;
     signatures.requests = signature;
     const canRequest = !RUNNING.includes(task.status);
+    const queued = task.queuedRequest;
     const target = task.review?.target;
     const review = isCodeReviewTask(task);
     setContent(
@@ -1561,10 +1650,19 @@ export function taskDetailView(root, { params }) {
           "div",
           { class: "row between wrap" },
           h("h3", {}, requests.length ? `Change requests (${requests.length})` : "Change requests"),
-          canRequest ? h("button", { class: "btn btn-sm", onclick: requestChanges }, "✎ Request changes") : null,
+          canRequest
+            ? h("button", { class: "btn btn-sm", onclick: requestChanges }, "✎ Request changes")
+            : h("button", { class: "btn btn-sm", onclick: queueChanges }, queued ? "✎ Edit queued request" : "⏳ Queue a change request"),
         ),
-        requests.length
-          ? h("div", { class: "change-requests" }, requests.map(changeRequestRow))
+        requests.length || queued
+          ? h(
+              "div",
+              { class: "change-requests" },
+              requests.map(changeRequestRow),
+              queued
+                ? h("div", { class: "comment comment-user comment-queued" }, queuedHead(queued, false), h("div", { class: "muted small queued-note" }, queuedNote()), renderMarkdown(queued.text))
+                : null,
+            )
           : h(
               "p",
               { class: "muted small" },
@@ -1572,7 +1670,9 @@ export function taskDetailView(root, { params }) {
                 ? "None yet. Ask the reviewers to change the review whenever it is not running: the lead reviewer revises it, the peer reviewer checks the revision."
                 : "None yet. Ask for changes whenever the task is not running: the manager re-evaluates the task and assigns the teams to handle them.",
             ),
-        canRequest ? null : h("p", { class: "muted small" }, "You can request changes once the task stops or finishes."),
+        canRequest || queued
+          ? null
+          : h("p", { class: "muted small" }, "While the task runs, you can queue one change request: the manager sends it when this run ends, and you can edit or discard it until then."),
       ),
     );
   }
@@ -2935,7 +3035,7 @@ export function taskDetailView(root, { params }) {
         { class: "comment-head" },
         h("span", { class: "mono comment-id" }, request.id),
         request.stage && !request.pending ? chip(`${STAGE_LABELS[request.stage]} stage`, "outline") : chip("the manager decides", "outline"),
-        h("span", { class: "muted small" }, `requested ${relTime(request.requestedAt)}${request.from && request.from !== "completed" ? ` (the task was ${request.from === "queued" ? "waiting to start" : request.from})` : ""}`),
+        h("span", { class: "muted small", title: request.requestedAt }, `${requestedText(request)}${request.from && request.from !== "completed" ? ` (the task was ${request.from === "queued" ? "waiting to start" : request.from})` : ""}`),
         h("span", { class: "spacer" }),
         chip(label, cls),
       ),
@@ -2978,7 +3078,7 @@ export function taskDetailView(root, { params }) {
         h(
           "span",
           { class: "muted small", title: request.requestedAt },
-          `requested ${relTime(request.requestedAt)}${request.from && request.from !== "completed" ? ` (the review was ${request.from === "queued" ? "waiting to start" : request.from})` : ""}`,
+          `${requestedText(request)}${request.from && request.from !== "completed" ? ` (the review was ${request.from === "queued" ? "waiting to start" : request.from})` : ""}`,
         ),
         h("span", { class: "spacer" }),
         chip(label, cls),
@@ -3004,142 +3104,180 @@ export function taskDetailView(root, { params }) {
 
   /**
    * Asks for changes to the task in any state but running. By default the manager re-evaluates the task for the request
-   * and decides which teams handle it (and so the task type); the user may also hand it to one stage directly.
+   * and decides which teams handle it (and so the task type); the user may also hand it to one stage directly. A code
+   * review's request goes to its reviewers.
    */
   async function requestChanges() {
     if (!task || RUNNING.includes(task.status)) return;
-    if (isCodeReviewTask(task)) {
-      await requestReviewChanges();
+    await changeDialog(null);
+  }
+
+  /**
+   * While the task runs: queues a change request - one can wait - that the manager sends when the run ends, or edits the
+   * one queued (also one the task holds after it was stopped).
+   */
+  async function queueChanges() {
+    if (!task) return;
+    if (!task.queuedRequest && !RUNNING.includes(task.status)) {
+      await requestChanges();
       return;
     }
-    const kinds = task.plan?.stages ?? task.stages.filter((stage) => stage.status !== "skipped").map((stage) => stage.kind);
-    // A stage chosen directly would bypass the manager's re-plan an earlier request is waiting for.
-    const waiting = (task.changeRequests ?? []).filter((request) => request.pending).map((request) => request.id);
+    await changeDialog({ editing: task.queuedRequest ?? null });
+  }
+
+  /**
+   * The Request changes dialog. With `queue`, the request waits for the run to end (`queue.editing`: the queued request
+   * being changed); without it, the request becomes U<n> now.
+   */
+  async function changeDialog(queue) {
+    const review = isCodeReviewTask(task);
+    const editing = queue?.editing ?? null;
     const nextId = `U${(task.changeRequests?.length ?? 0) + 1}`;
+    const draftKey = editing ? `${editing.queuedAt}#${editing.version}` : "new";
     const text = h("textarea", {
       class: "input",
       rows: "7",
-      value: requestDraft,
-      placeholder:
-        "Describe what you want changed, e.g. “Rename hello() to greet() and add a unit test for an empty name”, “Now implement the design”, “Skip the design and code it directly” or “Also run the e2e tests”.",
+      value: queue ? (queuedDraft?.key === draftKey ? queuedDraft.text : (editing?.text ?? "")) : requestDraft,
+      placeholder: review
+        ? "Describe how the review should change, e.g. “Also check the error handling in retry.ts”, “R2 is a false positive: the caller validates the input”, “Make the comments shorter” or “Focus on security issues only”."
+        : "Describe what you want changed, e.g. “Rename hello() to greet() and add a unit test for an empty name”, “Now implement the design”, “Skip the design and code it directly” or “Also run the e2e tests”.",
     });
-    const handler = h(
-      "select",
-      { class: "input" },
-      h("option", { value: "" }, "The manager decides (re-evaluates the task)"),
-      waiting.length ? null : kinds.map((kind) => h("option", { value: kind }, `The ${STAGE_LABELS[kind]} stage only`)),
-    );
-    const teamNote = h("small", { class: "muted" });
-    const updateNote = () => {
-      const kind = handler.value;
-      if (!kind) {
+    let handler = null;
+    let teamNote = null;
+    if (!review) {
+      const kinds = task.plan?.stages ?? task.stages.filter((stage) => stage.status !== "skipped").map((stage) => stage.kind);
+      // A stage chosen directly would bypass the manager's re-plan an earlier request is waiting for.
+      const waiting = (task.changeRequests ?? []).filter((request) => request.pending).map((request) => request.id);
+      handler = h(
+        "select",
+        { class: "input" },
+        h("option", { value: "" }, "The manager decides (re-evaluates the task)"),
+        waiting.length ? null : kinds.map((kind) => h("option", { value: kind }, `The ${STAGE_LABELS[kind]} stage only`)),
+      );
+      if (editing?.stage && !waiting.length && kinds.includes(editing.stage)) handler.value = editing.stage;
+      teamNote = h("small", { class: "muted" });
+      const updateNote = () => {
+        const kind = handler.value;
+        if (!kind) {
+          teamNote.textContent =
+            "The manager reads where the task stands and your request, then decides which teams handle it: the team that revises its work, new teams (e.g. coding to implement a finished design, testing to run the tests) or fewer (a stage your request makes unnecessary). The task type follows its teams." +
+            (waiting.length ? ` It also re-plans for ${waiting.join(", ")}, which is still waiting for it.` : "");
+          return;
+        }
+        const later = kinds.slice(kinds.indexOf(kind) + 1);
         teamNote.textContent =
-          "The manager reads where the task stands and your request, then decides which teams handle it: the team that revises its work, new teams (e.g. coding to implement a finished design, testing to run the tests) or fewer (a stage your request makes unnecessary). The task type follows its teams." +
-          (waiting.length ? ` It also re-plans for ${waiting.join(", ")}, which is still waiting for it.` : "");
-        return;
-      }
-      const later = kinds.slice(kinds.indexOf(kind) + 1);
-      teamNote.textContent =
-        `${STAGE_LABELS[kind]} stage: ${CHANGE_TEAMS[kind] ?? "its agents make and verify the change"}.` +
-        (later.length ? ` Then ${later.map((other) => (other === "testing" ? "the tests run again" : `the ${STAGE_LABELS[other]} stage updates to match`)).join(", then ")}.` : "");
-    };
-    handler.addEventListener("change", updateNote);
-    updateNote();
+          `${STAGE_LABELS[kind]} stage: ${CHANGE_TEAMS[kind] ?? "its agents make and verify the change"}.` +
+          (later.length ? ` Then ${later.map((other) => (other === "testing" ? "the tests run again" : `the ${STAGE_LABELS[other]} stage updates to match`)).join(", then ")}.` : "");
+      };
+      handler.addEventListener("change", updateNote);
+      updateNote();
+    }
+    const rounds = h("input", { class: "input", type: "number", min: "1", max: "10", value: String(editing?.rounds ?? task.maxRounds) });
     const situation = {
       failed: " The task failed: the agents continue from where it stopped.",
       cancelled: " The task was cancelled: the agents continue from where it stopped.",
       interrupted: " The task was interrupted: the agents continue from where it stopped.",
       queued: " The task has not started yet: it starts with your request.",
     };
-    const rounds = h("input", { class: "input", type: "number", min: "1", max: "10", value: String(task.maxRounds) });
+    const finished = Boolean(task.review?.curated);
+    const published = Boolean(task.review?.publications?.some((publication) => publication.main));
+    const intro = editing
+      ? `Queued ${relTime(editing.queuedAt)}. ${queuedNote()}`
+      : queue
+        ? review
+          ? `The reviewers are at work. Your request waits in the queue: when they finish - or the review fails - the manager sends it to them as change request ${nextId}: the lead reviewer revises the review for it, the peer reviewer checks the revision. One request can wait at a time; you can edit or discard it until then.`
+          : `The task is running. Your request waits in the queue: when this run ends - finished or failed - the manager sends it as change request ${nextId} and re-evaluates the task for it, as if you had asked then. One request can wait at a time; you can edit or discard it until then.`
+        : review
+          ? [
+              `This becomes change request ${nextId}. `,
+              finished
+                ? "The lead reviewer revises the review for it - checking the code, adding, changing or removing comments - and answers it; the peer reviewer checks the revision and signs off or objects. Your keep, drop and edit decisions stay unless the request changes those comments."
+                : "The reviewers take it into account as they finish the review, and the lead reviewer answers it in the final review.",
+              published ? " The pull request is not touched until you publish again: then changed comments are updated, removed ones deleted and new ones added." : "",
+            ]
+          : `This becomes change request ${nextId}.${situation[task.status] ?? ""} The agents make the change on their own branches and reviewers verify it, round by round; then the task branch is pushed again.`;
+    const what = review ? " to the review" : "";
     const pending = confirmDialog({
-      title: `Request changes · ${task.id}`,
+      title: editing ? `Edit the queued change request · ${task.id}` : queue ? `Queue a change request${what} · ${task.id}` : `Request changes${what} · ${task.id}`,
       body: h(
         "div",
         { class: "stack" },
-        h(
-          "p",
-          { class: "muted small" },
-          `This becomes change request ${nextId}.${situation[task.status] ?? ""} The agents make the change on their own branches and reviewers verify it, round by round; then the task branch is pushed again.`,
-        ),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "What should change?"), text),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Who handles it"), handler, teamNote),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Rounds (review rounds or test runs per stage)"), rounds),
+        h("p", { class: "muted small" }, intro),
+        !queue && task.queuedRequest
+          ? h("p", { class: "muted small" }, "Your queued change request still waits: the manager sends it once the run for this request ends. To send it instead, use Send now on it.")
+          : null,
+        h("label", { class: "field" }, h("span", { class: "field-label" }, review ? "What should change in the review?" : "What should change?"), text),
+        handler ? h("label", { class: "field" }, h("span", { class: "field-label" }, "Who handles it"), handler, teamNote) : null,
+        h("label", { class: "field" }, h("span", { class: "field-label" }, review ? "Final-review rounds (revision and sign-off)" : "Rounds (review rounds or test runs per stage)"), rounds),
       ),
-      confirmText: "Request changes",
+      confirmText: editing ? "Save" : queue ? "Queue request" : "Request changes",
       wide: true,
     });
     text.focus();
     const ok = await pending;
-    requestDraft = text.value;
+    if (queue) queuedDraft = { key: draftKey, text: text.value };
+    else requestDraft = text.value;
     if (!ok) return;
     if (!text.value.trim()) {
       toast("Describe the changes you want first", "error");
       return;
     }
+    const body = { request: text.value, ...(handler?.value ? { stage: handler.value } : {}), rounds: Number(rounds.value) || undefined };
     try {
-      await post(`/api/tasks/${encodeURIComponent(task.id)}/change-request`, {
-        request: text.value,
-        stage: handler.value || undefined,
-        rounds: Number(rounds.value) || undefined,
-      });
+      if (queue) {
+        await put(`/api/tasks/${encodeURIComponent(task.id)}/queued-request`, editing ? { ...body, version: editing.version, queuedAt: editing.queuedAt } : body);
+        queuedDraft = null;
+        toast(editing ? "Queued change request updated" : "Queued: the manager sends it when this run ends", "success");
+        return;
+      }
+      await post(`/api/tasks/${encodeURIComponent(task.id)}/change-request`, body);
       requestDraft = "";
-      toast(handler.value ? `Change request ${nextId} queued for the ${STAGE_LABELS[handler.value]} stage` : `Change request ${nextId} sent to the manager`, "success");
-      selectTab("conversation", false);
+      if (review) {
+        toast(`Change request ${nextId} sent to the reviewers`, "success");
+        selectTab("discussion", false);
+      } else {
+        toast(handler.value ? `Change request ${nextId} sent to the ${STAGE_LABELS[handler.value]} stage` : `Change request ${nextId} sent to the manager`, "success");
+        selectTab("conversation", false);
+      }
+    } catch (error) {
+      // The task started or stopped running meanwhile, or the queued request was sent: keep the text for the next try.
+      if (queue && (editing ? task.queuedRequest?.queuedAt !== editing.queuedAt : !RUNNING.includes(task.status))) {
+        if (RUNNING.includes(task.status)) queuedDraft = { key: "new", text: text.value };
+        else requestDraft = text.value;
+      } else if (!queue && RUNNING.includes(task.status)) {
+        queuedDraft = { key: "new", text: text.value };
+      }
+      toast(error.message, "error");
+    }
+  }
+
+  /** Sends the queued change request to the manager now (the task is not running). */
+  async function sendQueued() {
+    if (!task?.queuedRequest) return;
+    try {
+      const updated = await post(`/api/tasks/${encodeURIComponent(task.id)}/queued-request/send`);
+      const sent = updated?.changeRequests?.at(-1);
+      queuedDraft = null;
+      toast(sent ? `Sent as change request ${sent.id}` : "Sent to the manager", "success");
     } catch (error) {
       toast(error.message, "error");
     }
   }
 
-  /**
-   * Asks a code review's reviewers to change the review: the lead reviewer revises it for the request (or, before the
-   * review is finished, takes it into account) and the peer reviewer checks the revision.
-   */
-  async function requestReviewChanges() {
-    const nextId = `U${(task.changeRequests?.length ?? 0) + 1}`;
-    const finished = Boolean(task.review?.curated);
-    const published = Boolean(task.review?.publications?.some((publication) => publication.main));
-    const text = h("textarea", {
-      class: "input",
-      rows: "7",
-      value: requestDraft,
-      placeholder:
-        "Describe how the review should change, e.g. “Also check the error handling in retry.ts”, “R2 is a false positive: the caller validates the input”, “Make the comments shorter” or “Focus on security issues only”.",
+  async function discardQueued() {
+    const queued = task?.queuedRequest;
+    if (!queued) return;
+    const ok = await confirmDialog({
+      title: "Discard the queued change request?",
+      body: h("div", { class: "stack" }, h("p", { class: "muted small" }, "The manager will not send it."), h("blockquote", { class: "queued-quote" }, excerpt(queued.text, 600))),
+      confirmText: "Discard",
+      danger: true,
     });
-    const rounds = h("input", { class: "input", type: "number", min: "1", max: "10", value: String(task.maxRounds) });
-    const pending = confirmDialog({
-      title: `Request changes to the review · ${task.id}`,
-      body: h(
-        "div",
-        { class: "stack" },
-        h(
-          "p",
-          { class: "muted small" },
-          `This becomes change request ${nextId}. `,
-          finished
-            ? "The lead reviewer revises the review for it - checking the code, adding, changing or removing comments - and answers it; the peer reviewer checks the revision and signs off or objects. Your keep, drop and edit decisions stay unless the request changes those comments."
-            : "The reviewers take it into account as they finish the review, and the lead reviewer answers it in the final review.",
-          published ? " The pull request is not touched until you publish again: then changed comments are updated, removed ones deleted and new ones added." : "",
-        ),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "What should change in the review?"), text),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Final-review rounds (revision and sign-off)"), rounds),
-      ),
-      confirmText: "Request changes",
-      wide: true,
-    });
-    text.focus();
-    const ok = await pending;
-    requestDraft = text.value;
     if (!ok) return;
-    if (!text.value.trim()) {
-      toast("Describe the changes you want first", "error");
-      return;
-    }
     try {
-      await post(`/api/tasks/${encodeURIComponent(task.id)}/change-request`, { request: text.value, rounds: Number(rounds.value) || undefined });
-      requestDraft = "";
-      toast(`Change request ${nextId} sent to the reviewers`, "success");
-      selectTab("discussion", false);
+      await del(`/api/tasks/${encodeURIComponent(task.id)}/queued-request`, { queuedAt: queued.queuedAt });
+      queuedDraft = null;
+      toast("Queued change request discarded", "success");
     } catch (error) {
       toast(error.message, "error");
     }
@@ -3249,6 +3387,9 @@ export function taskDetailView(root, { params }) {
         "div",
         { class: "stack" },
         h("p", {}, continuing ? "The author addresses the open comments and the reviewer re-reviews, in fresh agent sessions." : "The task resumes from its last completed step in the existing worktree."),
+        task.queuedRequest
+          ? h("p", { class: "muted small" }, "Your queued change request waits until this run ends; then the manager sends it. To have this run take it on, use Send now on it instead.")
+          : null,
         h("label", { class: "field" }, h("span", { class: "field-label" }, "Review rounds for this attempt"), rounds),
       ),
       confirmText: continuing ? "Continue" : "Retry",

@@ -490,6 +490,25 @@ export interface ChangeRequest {
   plan?: ChangePlan;
   /** Code review tasks: how the reviewers revised the review for it (once the revision finished). */
   review?: ReviewRevision;
+  /** The user queued it while the task was running (when); the manager sent it once that run ended. */
+  queuedAt?: string;
+}
+
+/**
+ * A change request the user queued while the task was running - one at a time, editable until it is sent. The manager
+ * sends it as the next change request (U<n>) when the run ends (completed or failed); a run the user cancels, or the hub
+ * stops, holds it until the task's next run ends or the user sends it.
+ */
+export interface QueuedChangeRequest {
+  text: string;
+  /** The stage to hand it to directly; without one the manager decides who handles it. */
+  stage?: StageKind;
+  /** Review rounds (or test runs) per stage; for code reviews, final-review rounds. */
+  rounds: number;
+  queuedAt: string;
+  updatedAt: string;
+  /** Counts the user's edits: an edit of an outdated copy (another window, or a request already sent) is refused. */
+  version: number;
 }
 
 /** Code review tasks: how the reviewers handled a change request. */
@@ -777,6 +796,8 @@ export interface Task {
   pullRequest?: PullRequestInfo;
   /** Changes the user requested after the task ran (or while it waited to start), oldest first. */
   changeRequests?: ChangeRequest[];
+  /** The change request the user queued while the task runs, waiting for the manager to send it. */
+  queuedRequest?: QueuedChangeRequest;
   usage: Usage;
   attempt: number;
   /** Review rounds allowed for the current attempt (set on continue/retry). */

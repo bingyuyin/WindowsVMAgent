@@ -1486,6 +1486,31 @@ details > summary {
   margin-top: 6px;
   font-size: 13px;
 }
+.queued-card {
+  border-left: 3px solid var(--accent);
+}
+.queued-card.queued-held {
+  border-left-color: var(--warning);
+}
+.queued-card .comment-head,
+.comment-queued .comment-head {
+  margin-bottom: 2px;
+}
+.queued-note {
+  margin: 0 0 6px;
+}
+.change-requests .comment.comment-queued {
+  border-style: dashed;
+  border-left-style: solid;
+  border-left-color: var(--accent);
+}
+.queued-quote {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
 .request-card .request-target {
   margin: 2px 0 8px;
 }

@@ -172,7 +172,8 @@ flowchart LR
    queued) you can ask for further changes or adjustments, as often as you like; the manager re-evaluates
    the task for each request (see [Requesting changes](#requesting-changes-the-manager-re-plans-the-task)).
    A code review's requests go to its reviewers, who revise the review (see
-   [Changing a finished review](#changing-a-finished-review)).
+   [Changing a finished review](#changing-a-finished-review)). While the task runs, queue the next one: the
+   manager sends it when the run ends (see [Queueing a change request](#queueing-a-change-request-while-the-task-runs)).
 
 The **📝 Original request** link under the task's title (and the **Request** tab, *Requests (N)* once you
 asked for changes) shows what you asked for: the original description in full, then every change request
@@ -249,6 +250,26 @@ How the teams work on it:
 - The task then completes again and its branch is pushed, so an open pull request picks up the change.
   The Result and Requests tabs list every change request with its status, the manager's decision and the
   agent's response.
+
+### Queueing a change request while the task runs
+
+A running task (also one waiting for your answer) has **⏳ Queue a change request** instead (title bar and
+Requests tab): the same form - what should change, who handles it, the rounds - but the request waits.
+
+- **One waits at a time.** It shows as *Your next change request* below the status card, in the Requests
+  tab, and as **⏳ change queued** on the task list. Until the manager sends it, **✎ Edit** it (add what
+  else should change there) or **Discard** it.
+- **When the run ends** - completed, approved or not, or failed - the manager sends it as the next change
+  request (U1, U2, …), exactly as if you had asked then: it re-evaluates the task for it, or hands it to the
+  stage you chose (if that stage cannot take it any more, the manager decides), and a code review's
+  reviewers revise the review. The task's branch is still pushed with the work the run completed. The
+  agents are told you wrote it before seeing that run's result, so they first check what is already done.
+- **A run you cancel** - even when the cancel comes as the run ends - **or one the hub stops holds it**, as
+  you stopped the task on purpose: it shows as *not sent*, waits for the task's next run to end (Retry), or
+  **Send now** sends it to the manager at once.
+- An edit that comes too late - the manager sent the request while you were editing - is refused with the
+  change request it became, and the text is kept for a new queued request. Edits from an outdated copy
+  (another window) are refused too.
 
 ## Code review: two reviewers, then you publish
 
@@ -353,7 +374,9 @@ While the reviewers revise, the review is shown as it was and is locked. A revis
 cancelled leaves it as it was: curate and publish it as before, or **Retry** (it resumes where it stopped,
 e.g. with the peer's sign-off - unless you changed the review meanwhile: then the lead revises it again, from
 the review as you have it now) or request changes again. A request made before the review first finished
-is simply taken into account: the final review answers it.
+is simply taken into account: the final review answers it. While the reviewers are at work, **⏳ Queue a
+change request** instead: the manager sends it to them once they finish, and the lead revises the finished
+review for it (see [Queueing a change request](#queueing-a-change-request-while-the-task-runs)).
 
 ## Execute & verify: running test automation
 
@@ -722,6 +745,9 @@ test output. Use a private repository.
 | `GET/POST /api/tasks` · `GET/DELETE /api/tasks/:id` | Tasks (`kind`: `auto`, `coding`, `testing`, `design`, `document`, `design-coding`, `review`; optional `managerModel` for Auto; `reviewTarget` (pull request number/URL or branch) and optional `peerReviewerModel` for Code review) |
 | `POST /api/tasks/:id/cancel` · `POST /api/tasks/:id/retry` · `POST /api/tasks/:id/input` | Control and answers |
 | `POST /api/tasks/:id/change-request` | Request changes to a task that is not running (`request`, optional `rounds`; optional `stage` hands it to that stage directly, otherwise the manager re-plans the task for it; a code review's request goes to its reviewers, `rounds` being final-review rounds) |
+| `PUT /api/tasks/:id/queued-request` | Queue one change request while the task runs (`request`, optional `stage`, `rounds`); the manager sends it when the run ends. With `version` and `queuedAt` (from `task.queuedRequest`) it edits the one queued |
+| `DELETE /api/tasks/:id/queued-request` | Discard the queued change request (optional `queuedAt`: the one you saw) |
+| `POST /api/tasks/:id/queued-request/send` | Send the queued change request now, on a task that is not running (e.g. cancelled) |
 | `GET /api/tasks/:id/diff?from=&to=` | Changes |
 | `POST /api/tasks/:id/push` | Push the task's work to the remote now (retry, or with automatic pushes off): the branch head of a completed task, the latest approved work of one that did not finish. `{ "rewind": true }` lets the approved work move the remote branch back from later, unapproved work of the task |
 | `GET /api/tasks/:id/pull-request` · `POST /api/tasks/:id/pull-request` | What the remote supports and what a push would deliver (`deliverable`: the commit, and for tasks that did not finish the approved stage and round, plus `remoteAhead` when the remote branch is beyond it: later work of the task, or foreign commits) / open the pull request (returns it, or the host's `createUrl`; it never rewinds the remote branch) |

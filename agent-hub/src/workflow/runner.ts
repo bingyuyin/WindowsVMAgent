@@ -120,6 +120,13 @@ interface InputWaiter {
   resolve: (answer: string) => void;
 }
 
+/** A change request as checked: its text, the stage it goes to (none: the manager decides) and the rounds. */
+interface CheckedRequest {
+  text: string;
+  target?: StageKind;
+  rounds: number;
+}
+
 /** Result of asking for a pull request: either it exists/was created, or the host's create page to open. */
 export interface PullRequestOutcome {
   pullRequest?: PullRequestInfo;
@@ -419,15 +426,104 @@ export class TaskRunner {
    */
   requestChanges(id: string, input: { request: string; stage?: string; rounds?: number }): Task {
     const task = this.get(id);
-    if (this.running.has(id) || task.status === "running" || task.status === "needs-input") {
-      throw new HttpError(409, "The task is running: cancel it or let it finish, then request the changes");
+    if (this.inProgress(task)) {
+      throw new HttpError(409, "The task is running: cancel it or let it finish, then request the changes - or queue them, and the manager sends them when the run ends");
     }
+    if (isCodeReview(task) && this.publishing.has(id)) throw new HttpError(409, "The review is being published; request the changes once publishing has finished");
+    this.fileChangeRequest(task, this.checkChangeRequest(task, input));
+    return task;
+  }
+
+  /**
+   * Queues a change request while the task runs - one at a time - or updates the one waiting (`version` and `queuedAt`:
+   * the copy the user edited). The manager sends it as the next change request when the run ends, completed or failed,
+   * as if the user had asked then; a run the user cancels, or the hub stops, holds it until the task's next run ends or
+   * the user sends it.
+   */
+  queueChangeRequest(id: string, input: { request: string; stage?: string; rounds?: number; version?: number; queuedAt?: string }): Task {
+    const task = this.get(id);
+    const queued = task.queuedRequest;
+    if (input.version !== undefined) {
+      if (!queued || queued.queuedAt !== input.queuedAt) throw new HttpError(409, this.goneFromQueue(task, input.queuedAt, Boolean(queued)));
+      if (queued.version !== input.version) {
+        throw new HttpError(409, "The queued change request changed since you opened it (in another window?): reload the task and edit it again");
+      }
+    } else {
+      if (queued) throw new HttpError(409, "A change request is already queued, and one can wait at a time: edit it to add what else should change");
+      if (!this.inProgress(task)) throw new HttpError(409, "The task is not running: request the changes directly");
+    }
+    const checked = this.checkChangeRequest(task, input);
+    const now = nowIso();
+    task.queuedRequest = {
+      text: checked.text,
+      ...(checked.target ? { stage: checked.target } : {}),
+      rounds: checked.rounds,
+      queuedAt: queued?.queuedAt ?? now,
+      updatedAt: now,
+      version: (queued?.version ?? 0) + 1,
+    };
+    const routing = checked.target ? ` (for the ${STAGE_TITLES[checked.target]} stage)` : "";
+    const running = this.inProgress(task);
+    this.emit(task, {
+      type: "info",
+      text: queued
+        ? `You updated the queued change request${routing}: ${truncate(checked.text, 2000)}. ${running ? "The manager sends it when this run ends." : "It waits for the task's next run to end, or for you to send it."}`
+        : `Change request queued while the task runs${routing}: ${truncate(checked.text, 2000)}. The manager sends it when this run ends, as the next change request.`,
+      data: { queuedRequest: true },
+    });
+    this.comm(task, {
+      from: "user",
+      to: "manager",
+      kind: "lifecycle",
+      text: `${queued ? "Updated the queued" : "Queued a"} change request: ${truncate(firstLine(checked.text), 160)} - ${running ? "the manager sends it when this run ends" : "it waits for the task's next run"}`,
+    });
+    this.publish(task);
+    return task;
+  }
+
+  /** Drops the change request the user queued (`queuedAt`: the one they saw), before the manager sends it. */
+  discardQueuedRequest(id: string, input: { queuedAt?: string } = {}): Task {
+    const task = this.get(id);
+    const queued = task.queuedRequest;
+    if (!queued || (input.queuedAt && queued.queuedAt !== input.queuedAt)) throw new HttpError(409, this.goneFromQueue(task, input.queuedAt, Boolean(queued)));
+    delete task.queuedRequest;
+    this.emit(task, { type: "info", text: `You discarded the queued change request: ${truncate(firstLine(queued.text), 300)}`, data: { queuedRequest: true } });
+    this.comm(task, { from: "user", to: "manager", kind: "lifecycle", text: "Discarded the queued change request" });
+    this.publish(task);
+    return task;
+  }
+
+  /** Sends the queued change request now, on a task that is not running (one the user stopped, or that waits to start). */
+  sendQueuedRequest(id: string): Task {
+    const task = this.get(id);
+    if (!task.queuedRequest) throw new HttpError(409, "No change request is queued");
+    if (this.inProgress(task)) throw new HttpError(409, "The manager sends it when this run ends; cancel the task to send it now");
+    if (isCodeReview(task) && this.publishing.has(id)) throw new HttpError(409, "The review is being published; send the request once publishing has finished");
+    this.fileQueuedRequest(task, "user");
+    return task;
+  }
+
+  /** Why the queued request the user acted on is not there (any more). */
+  private goneFromQueue(task: Task, queuedAt: string | undefined, other: boolean): string {
+    const sent = queuedAt ? task.changeRequests?.find((request) => request.queuedAt === queuedAt) : undefined;
+    if (sent) {
+      return `That queued request was already sent, as change request ${sent.id}${this.inProgress(task) || task.status === "queued" ? ", and the agents are taking it on" : ""}: queue a new one for anything else`;
+    }
+    return other ? "Another change request is queued now: reload the task to see it" : "No change request is queued (it was discarded)";
+  }
+
+  /** The task's run is in progress: its agents are at work, or one waits for the user's answer. */
+  private inProgress(task: Task): boolean {
+    return this.running.has(task.id) || task.status === "running" || task.status === "needs-input";
+  }
+
+  /** Checks what a change request asks for: its text, the stage it goes to (none: the manager decides), the rounds. */
+  private checkChangeRequest(task: Task, input: { request: string; stage?: string; rounds?: number }): CheckedRequest {
     const text = (input.request ?? "").trim();
     if (!text) throw new HttpError(400, "Describe the changes you want");
     if (text.length > 20_000) throw new HttpError(400, "The change request is too long (max 20,000 characters)");
     const review = isCodeReview(task);
     if (review && input.stage) throw new HttpError(400, "A code review has no stages: its reviewers revise the review for the request");
-    if (review && this.publishing.has(id)) throw new HttpError(409, "The review is being published; request the changes once publishing has finished");
     const kinds = stageKindsOf(task);
     const target = (review ? undefined : input.stage || undefined) as StageKind | undefined;
     if (target && !kinds.includes(target)) {
@@ -439,7 +535,70 @@ export class TaskRunner {
     }
     const rounds = input.rounds ?? task.maxRounds;
     if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) throw new HttpError(400, "Rounds must be an integer between 1 and 10");
+    return { text, ...(target ? { target } : {}), rounds };
+  }
 
+  /**
+   * Sends the change request the user queued as the next change request, as if they asked now. When the stage it was
+   * meant for cannot take it any more (the task changed meanwhile), the manager decides who handles it.
+   */
+  private fileQueuedRequest(task: Task, by: "manager" | "user"): ChangeRequest {
+    const queued = task.queuedRequest!;
+    let checked: CheckedRequest;
+    let note = "";
+    try {
+      checked = this.checkChangeRequest(task, { request: queued.text, stage: queued.stage, rounds: queued.rounds });
+    } catch (error) {
+      if (!queued.stage) throw error;
+      checked = this.checkChangeRequest(task, { request: queued.text, rounds: queued.rounds });
+      note = ` It was meant for the ${STAGE_TITLES[queued.stage]} stage, which cannot take it now (${errorMessage(error)}), so the manager decides who handles it.`;
+    }
+    const requestId = `U${(task.changeRequests?.length ?? 0) + 1}`;
+    delete task.queuedRequest;
+    const ended = task.status === "failed" ? "failed" : "finished";
+    this.emit(task, {
+      type: "info",
+      text: by === "manager" ? `The run ${ended}: the manager sends the change request you queued as ${requestId}.${note}` : `You sent the queued change request as ${requestId}.${note}`,
+      data: { changeRequest: requestId, queuedRequest: true },
+    });
+    if (by === "manager") {
+      this.comm(task, { from: "manager", to: "manager", kind: "lifecycle", text: `The run ${ended}: sending the change request the user queued as ${requestId}` });
+    }
+    return this.fileChangeRequest(task, checked, queued.queuedAt);
+  }
+
+  /**
+   * The run ended: the change request the user queued meanwhile goes to the manager now - unless the user stopped the
+   * task (also when the run finished before the cancel took effect: `cancelRequested`), or the hub did: then it waits
+   * for the task's next run, or for the user to send it.
+   */
+  private takeQueuedRequest(task: Task, cancelRequested: boolean): void {
+    if (!task.queuedRequest || task.status === "interrupted" || this.shuttingDown) return;
+    if (task.status === "cancelled" || cancelRequested) {
+      const late = task.status !== "cancelled" ? " (the run had finished meanwhile)" : "";
+      this.emit(task, {
+        type: "info",
+        text: `The change request you queued was not sent, as you cancelled the task${late}: it goes to the manager when the task's next run ends, or send it now.`,
+        data: { queuedRequest: true },
+      });
+      this.comm(task, { from: "manager", to: "user", kind: "lifecycle", text: "Holding the queued change request: the task was cancelled" });
+      this.publish(task);
+      return;
+    }
+    try {
+      this.fileQueuedRequest(task, "manager");
+    } catch (error) {
+      this.emit(task, { type: "warning", text: `The manager could not send the change request you queued: ${errorMessage(error)}. Send it from the task page.` });
+      this.publish(task);
+    }
+  }
+
+  /** Files a checked change request as U<n>: the manager re-plans for it, its stage takes it, or the reviewers revise the review. */
+  private fileChangeRequest(task: Task, checked: CheckedRequest, queuedAt?: string): ChangeRequest {
+    const { text, target, rounds } = checked;
+    const id = task.id;
+    const review = isCodeReview(task);
+    const kinds = stageKindsOf(task);
     const requestId = `U${(task.changeRequests?.length ?? 0) + 1}`;
     const from = task.status;
     const failure = task.status === "failed" ? truncate(task.error ?? "", 1000) : undefined;
@@ -458,6 +617,7 @@ export class TaskRunner {
       routing: review ? "reviewers" : target ? "user" : "manager",
       from,
       ...(failure ? { failure } : {}),
+      ...(queuedAt ? { queuedAt } : {}),
     };
     (task.changeRequests ??= []).push(request);
     if (review) {
@@ -508,7 +668,7 @@ export class TaskRunner {
     }
     this.publish(task);
     this.pump();
-    return task;
+    return request;
   }
 
   private requeue(task: Task, rounds: number, verb: string): void {
@@ -1120,12 +1280,13 @@ export class TaskRunner {
       this.running.delete(task.id);
       this.waiters.delete(task.id);
       this.heartbeatsPublished.delete(task.id);
+      // The head this attempt completed with: the task may run again before the push gets its turn - at once, when the
+      // user queued a change request meanwhile.
+      const push = task.status === "completed" && store.settings.pushOnComplete && !isCodeReview(task) && !this.shuttingDown ? { sha: task.result?.headSha } : null;
       this.publish(task);
+      this.takeQueuedRequest(task, entry.controller.signal.aborted);
       this.pump();
-      // The head this attempt completed with: the task may run again before the push gets its turn.
-      if (task.status === "completed" && store.settings.pushOnComplete && !isCodeReview(task) && !this.shuttingDown) {
-        this.afterTask(this.pushTask(task, true, { sha: task.result?.headSha }));
-      }
+      if (push) this.afterTask(this.pushTask(task, true, push));
     }
   }
 

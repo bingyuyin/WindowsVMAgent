@@ -283,6 +283,165 @@ describe("change requests re-planned by the manager", () => {
   });
 });
 
+describe("change requests queued while the task runs", () => {
+  /** A turn that waits until the test opens the gate (the task stays running until then). */
+  const gated = () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const wait: Step = () => gate;
+    return { wait, open: () => open() };
+  };
+
+  test("the manager sends the queued request when the run ends; until then the user edits it, and one waits at a time", async () => {
+    const gate = gated();
+    const h = createHarness({
+      coder: [steps(gate.wait, writeFile("greet.js", "let greet = () => 'hi';\nexport { greet };\n"), submitWork("Added greet()"))],
+      "code-reviewer": [submitReview("approve"), submitReview("approve")],
+      planner: [submitChangePlan(["coding"], "coding", { coding: "Declare greet() with const and add a default export" })],
+      resolver: [
+        steps(
+          writeFile("greet.js", "const greet = () => 'hi';\nexport { greet };\nexport default greet;\n"),
+          submitWork("Declared greet with const and exported it as default", [{ comment_id: "U1", status: "addressed", note: "Done" }]),
+        ),
+      ],
+    });
+    try {
+      const created = await h.runner.submit({ description: "Add a greet function", kind: "coding", repoId: "sample" });
+      const id = created.id;
+      const task = h.store.getTask(id)!;
+      await waitFor(() => h.driver.prompts.coder?.length === 1);
+      assert.throws(() => h.runner.sendQueuedRequest(id), /No change request is queued/);
+
+      h.runner.queueChangeRequest(id, { request: "Declare greet with const" });
+      const queuedAt = task.queuedRequest!.queuedAt;
+      assert.deepEqual({ ...task.queuedRequest!, queuedAt: "", updatedAt: "" }, { text: "Declare greet with const", rounds: 3, queuedAt: "", updatedAt: "", version: 1 });
+      assert.equal(summarizeTask(task).queuedRequest?.text, "Declare greet with const");
+      assert.throws(() => h.runner.queueChangeRequest(id, { request: "And more" }), /A change request is already queued, and one can wait at a time/);
+      assert.throws(() => h.runner.queueChangeRequest(id, { request: "x", version: 0, queuedAt }), /changed since you opened it/);
+      assert.throws(() => h.runner.sendQueuedRequest(id), /The manager sends it when this run ends/);
+      h.runner.queueChangeRequest(id, { request: "Declare greet with const, and export it as default too", version: 1, queuedAt });
+      assert.deepEqual([task.queuedRequest?.version, task.queuedRequest?.queuedAt, task.changeRequests], [2, queuedAt, undefined]);
+
+      gate.open();
+      await h.runner.idle();
+      assert.equal(task.status, "completed", String(task.error));
+      assert.equal(task.queuedRequest, undefined);
+      const request = task.changeRequests![0]!;
+      assert.deepEqual(
+        [request.id, request.text, request.routing, request.from, request.queuedAt, request.attempt, request.stage],
+        ["U1", "Declare greet with const, and export it as default too", "manager", "completed", queuedAt, 2, "coding"],
+      );
+      const prompt = h.driver.prompts.planner![0]!;
+      assert.match(prompt, /- \[U1\] \(current\) Declare greet with const, and export it as default too\n\nThe user wrote U1 while an earlier run of the task was still in progress, before seeing its result/);
+      assert.match(prompt, /When U1 came in \(queued by the user while the task was running\), it had finished\./);
+      assert.match(git(h.repoPath, "show", `${task.branch}:greet.js`), /^const greet[\s\S]*export default greet/);
+
+      // Too late to edit it: it was sent.
+      assert.throws(() => h.runner.queueChangeRequest(id, { request: "y", version: 2, queuedAt }), /That queued request was already sent, as change request U1: queue a new one/);
+      assert.throws(() => h.runner.queueChangeRequest(id, { request: "y" }), /The task is not running: request the changes directly/);
+      const comm = commOf(h, id);
+      assert.ok(comm.includes("user>manager:lifecycle:Queued a change request: Declare greet with const - the manager sends it when this run ends"));
+      assert.ok(comm.includes("user>manager:lifecycle:Updated the queued change request: Declare greet with const, and export it as default too - the manager sends it when this run ends"));
+      const completed = comm.findIndex((line) => line.startsWith("manager>user:lifecycle:Completed"));
+      const sent = comm.indexOf("manager>manager:lifecycle:The run finished: sending the change request the user queued as U1");
+      assert.ok(completed >= 0 && sent > completed, "the run completes, then the manager sends the request");
+      assert.ok(comm.includes("user>manager:lifecycle:Change request U1: Declare greet with const, and export it as default too - the manager re-evaluates the task for it"));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a run the user cancels holds the queued request: they can still edit it, and send it themselves", async () => {
+    const h = createHarness({
+      coder: [hang, steps(writeFile("greet.js", "export const greet = () => 'hi';\nexport default greet;\n"), submitWork("Added greet() with a default export"))],
+      "code-reviewer": [submitReview("approve")],
+    });
+    try {
+      const created = await h.runner.submit({ description: "Add a greet function", kind: "coding", repoId: "sample" });
+      const id = created.id;
+      const task = h.store.getTask(id)!;
+      await waitFor(() => h.driver.prompts.coder?.length === 1);
+      h.runner.queueChangeRequest(id, { request: "Export greet as default", stage: "coding" });
+      const queuedAt = task.queuedRequest!.queuedAt;
+      h.runner.cancel(id);
+      await h.runner.idle();
+      assert.equal(task.status, "cancelled");
+      assert.deepEqual([task.queuedRequest?.text, task.queuedRequest?.stage, task.changeRequests], ["Export greet as default", "coding", undefined], "not sent: the user stopped the task");
+      const events = await h.store.readEvents(id);
+      assert.ok(events.some((event) => event.text.startsWith("The change request you queued was not sent, as you cancelled the task")));
+
+      h.runner.queueChangeRequest(id, { request: "Export greet as default too", stage: "coding", version: 1, queuedAt });
+      assert.throws(() => h.runner.discardQueuedRequest(id, { queuedAt: "2020-01-01T00:00:00.000Z" }), /Another change request is queued now/);
+      h.runner.sendQueuedRequest(id);
+      const request = task.changeRequests![0]!;
+      assert.deepEqual(
+        [request.id, request.text, request.routing, request.stage, request.from, request.queuedAt, task.queuedRequest],
+        ["U1", "Export greet as default too", "user", "coding", "cancelled", queuedAt, undefined],
+      );
+      assert.throws(() => h.runner.discardQueuedRequest(id, { queuedAt }), /That queued request was already sent, as change request U1/);
+      await h.runner.idle();
+      assert.equal(task.status, "completed", String(task.error));
+      assert.match(h.driver.prompts.coder![1]!, /- \[U1\] \(current\) Export greet as default too\n\nThe user wrote U1 while an earlier run/);
+      assert.ok(commOf(h, id).includes("manager>user:lifecycle:Holding the queued change request: the task was cancelled"));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a cancel that comes as the run finishes holds the queued request too", async () => {
+    const gate = gated();
+    const h = createHarness({
+      coder: [steps(gate.wait, writeFile("greet.js", "export const greet = () => 'hi';\n"), submitWork("Added greet()"))],
+      "code-reviewer": [submitReview("approve")],
+    });
+    try {
+      const created = await h.runner.submit({ description: "Add a greet function", kind: "coding", repoId: "sample" });
+      const id = created.id;
+      const task = h.store.getTask(id)!;
+      await waitFor(() => h.driver.prompts.coder?.length === 1);
+      h.runner.queueChangeRequest(id, { request: "Also add a farewell function" });
+      // The user cancels while the manager wraps the run up: too late to stop the run, but not the request.
+      h.bus.onTask(id, (message) => {
+        if (message.type === "event" && message.event.data?.phase === "finalizing") h.runner.cancel(id);
+      });
+      gate.open();
+      await h.runner.idle();
+      assert.equal(task.status, "completed");
+      assert.deepEqual([task.queuedRequest?.text, task.changeRequests], ["Also add a farewell function", undefined]);
+      const events = await h.store.readEvents(id);
+      assert.ok(events.some((event) => event.text.startsWith("The change request you queued was not sent, as you cancelled the task (the run had finished meanwhile)")));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("after a run that failed the manager sends the queued request too, with why the run failed", async () => {
+    const gate = gated();
+    const h = createHarness({
+      coder: [steps(gate.wait, writeFile("greet.js", "export const greet = () => 'hi';\n"), submitWork("Added greet()"))],
+      "code-reviewer": [crash, crash, crash, crash],
+      planner: [hang],
+    });
+    try {
+      const created = await h.runner.submit({ description: "Add a greet function", kind: "coding", repoId: "sample" });
+      const id = created.id;
+      const task = h.store.getTask(id)!;
+      await waitFor(() => h.driver.prompts.coder?.length === 1);
+      h.runner.queueChangeRequest(id, { request: "Also add a farewell function" });
+      gate.open();
+      await waitFor(() => h.driver.prompts.planner?.length === 1, 60_000);
+      const request = task.changeRequests![0]!;
+      assert.deepEqual([request.id, request.from, request.routing, task.queuedRequest], ["U1", "failed", "manager", undefined]);
+      assert.match(request.failure ?? "", /^Code reviewer could not be recovered after 3 attempts/);
+      assert.match(h.driver.prompts.planner![0]!, /When U1 came in \(queued by the user while the task was running\), it had failed: Code reviewer could not be recovered/);
+      h.runner.cancel(id);
+      await h.runner.idle();
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
 describe("change requests on work the task left unfinished", () => {
   test("review comments nobody resolved yet are resolved with the request, and the reviewer checks everything since its last review", async () => {
     const h = createHarness({

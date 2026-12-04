@@ -225,12 +225,19 @@ function objectionsText(signoff: SignOff): string {
 /** The user's change requests a final review (or its revision) must answer, in full. */
 function requestsBlock(requests: readonly ChangeRequest[], revision: boolean): string {
   const lines = [
-    revision ? "The user read the finished review and asks for changes to it:" : "The user added change requests; the final review must handle them:",
+    revision
+      ? queuedOnly(requests)
+        ? "While the review was still running, the user queued changes to it (they had not read the finished review yet):"
+        : "The user read the finished review and asks for changes to it:"
+      : "The user added change requests; the final review must handle them:",
     "",
   ];
   for (const request of requests) lines.push(`### Change request ${request.id}`, "", quote(truncate(request.text, 20_000)), "");
   return lines.join("\n");
 }
+
+/** Every request was queued by the user while the review ran, before they saw its result. */
+const queuedOnly = (requests: readonly ChangeRequest[]): boolean => requests.length > 0 && requests.every((request) => request.queuedAt);
 
 /** The review as the user has it: the comments with the user's decisions and edits, and what is on the pull request. */
 function workingCopyText(workingCopy: readonly CuratedComment[], review: CodeReview, finalized: FinalReview | undefined): string {
@@ -275,7 +282,9 @@ function revisionPrompt(
     ...preamble(input),
     `## Round ${input.round}: revise the review for the user's change request${input.requests.length === 1 ? "" : "s"}`,
     "",
-    "The review is finished: the user read it, curates its comments (keep, drop or edit each one) before publishing them on the pull request, and asks for changes.",
+    queuedOnly(input.requests)
+      ? "The review is finished: the user curates its comments (keep, drop or edit each one) before publishing them on the pull request. They queued the changes below while it was still running, so first check what the review already covers."
+      : "The review is finished: the user read it, curates its comments (keep, drop or edit each one) before publishing them on the pull request, and asks for changes.",
     "",
     requestsBlock(input.requests, true),
     "## The review as the user has it",

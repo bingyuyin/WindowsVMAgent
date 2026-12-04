@@ -310,6 +310,13 @@ function taskCard(task) {
         chip(status.label, status.cls),
         h("span", { class: "task-id mono" }, task.id),
         h("span", { class: "muted" }, `${KIND_LABELS[task.kind]} · ${task.repoName}${task.todoId ? ` · from to-do ${task.todoId}` : ""}`),
+        task.queuedRequest
+          ? chip(
+              "⏳ change queued",
+              running ? "info" : "warning",
+              `${running ? "The manager sends this change request when the run ends" : "A queued change request waits for the task's next run (or for you to send it)"}: ${task.queuedRequest.text}`,
+            )
+          : null,
       ),
       h("div", { class: "task-title" }, task.title),
       pipelineMini(task),

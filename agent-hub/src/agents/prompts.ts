@@ -299,6 +299,13 @@ function requestBlock(task: Task): string {
       const current = request.attempt === task.attempt;
       lines.push(`- [${request.id}]${current ? " (current)" : ""} ${truncate(request.text.trim(), current ? 20_000 : 2000).replace(/\n/g, "\n  ")}`);
     }
+    const queued = requests.filter((request) => request.queuedAt && request.attempt === task.attempt).map((request) => request.id);
+    if (queued.length) {
+      lines.push(
+        "",
+        `The user wrote ${queued.join(", ")} while an earlier run of the task was still in progress, before seeing its result: check what is already done before you change anything for ${queued.length === 1 ? "it" : "them"}.`,
+      );
+    }
   }
   return lines.join("\n");
 }
@@ -861,6 +868,7 @@ export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest
               ? "it had not started yet"
               : "it had stopped";
   const kinds = stageKindsOf(task);
+  const queued = requests.length > 0 && requests.every((request) => request.queuedAt);
   const lines = [
     requestBlock(task),
     contextBlock(context, "planner"),
@@ -868,7 +876,7 @@ export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest
     "",
     "## Where the task stands",
     "",
-    `- Type: ${TASK_KIND_NAMES[task.kind]}; stages: ${kinds.map((kind) => STAGE_NAMES[kind]).join(" → ") || "none"}. When the user asked for ${ids}, ${before}.`,
+    `- Type: ${TASK_KIND_NAMES[task.kind]}; stages: ${kinds.map((kind) => STAGE_NAMES[kind]).join(" → ") || "none"}. ${queued ? `When ${ids} came in (queued by the user while the task was running)` : `When the user asked for ${ids}`}, ${before}.`,
     ...task.stages.map((stage) => stageState(task, stage)),
     task.branch && task.baseSha
       ? `- Task branch \`${task.branch}\` at ${branch.head.slice(0, 10)}: ${branch.commits} commit(s)${branch.shortStat ? ` (${branch.shortStat})` : ""} since the base \`${task.baseRef}\` (${task.baseSha.slice(0, 10)}). Your worktree is checked out there.`
