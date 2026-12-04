@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { CopilotSession, SessionEvent } from "@github/copilot-sdk";
 import type { CopilotService } from "../copilot/service.ts";
 import { ROLE_LABELS } from "../types.ts";
 import { errorMessage, firstLine, randomId, truncate } from "../util.ts";
@@ -37,6 +37,8 @@ export class CopilotAgentDriver implements AgentDriver {
       tools: buildSubmitTools(spec.submit),
       skillDirectories: spec.skillDirectories,
       disabledSkills: spec.disabledSkills,
+      // Folder-level instruction files (a nested AGENTS.md) load when the agent reads files in their folders.
+      enableOnDemandInstructionDiscovery: true,
       onPermissionRequest: (request) => policy(request),
       onUserInputRequest: async (request) => {
         const choices = request.choices ?? [];
@@ -52,6 +54,7 @@ export class CopilotAgentDriver implements AgentDriver {
       coauthorEnabled: false,
       onEvent: (event) => forwardEvent(event, spec.observer, toolNames, spec.workingDirectory),
     });
+    if (spec.excludedInstructions?.length) await excludeInstructions(session, spec.excludedInstructions, spec.workingDirectory, spec.observer);
 
     return {
       sessionId,
@@ -72,6 +75,24 @@ export class CopilotAgentDriver implements AgentDriver {
         await session.disconnect().catch(() => undefined);
       },
     };
+  }
+}
+
+/**
+ * Best effort: keeps instruction files that do not apply to the agent's role out of its system prompt (the runtime
+ * loads instructions as the coding agent does). The agent's instructions also tell it to ignore them.
+ */
+async function excludeInstructions(session: CopilotSession, files: readonly string[], cwd: string, observer: AgentObserver): Promise<void> {
+  const normalize = (file: string) => (path.isAbsolute(file) ? path.relative(cwd, file) : file).replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  const excluded = new Set(files.map(normalize));
+  try {
+    const { sources } = await session.rpc.instructions.getSources();
+    const ids = sources.filter((source) => excluded.has(normalize(source.sourcePath))).map((source) => source.id);
+    if (!ids.length) return;
+    const { success } = await session.rpc.options.update({ disabledInstructionSources: ids });
+    if (!success) throw new Error("the runtime did not apply the change");
+  } catch (error) {
+    observer.onInfo(`Could not unload the instruction files excluded from code review (${errorMessage(error)}); the reviewer is told to ignore them`);
   }
 }
 

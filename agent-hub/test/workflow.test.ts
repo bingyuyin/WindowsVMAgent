@@ -734,6 +734,97 @@ describe("repository context", () => {
     }
   });
 
+  test("each role follows the repository's agent profile for it, and reviewers its code review instructions", async () => {
+    const h = createHarness(
+      {
+        coder: [steps(writeFile("f.ts", "export {};\n"), submitWork("f"))],
+        "code-reviewer": [submitReview("approve")],
+      },
+      {
+        files: {
+          ".github/agents/coder.agent.md": "---\nname: coder\ndescription: Implements features the house way\nskills:\n  - api-style\n---\nAlways add a changelog entry.\n",
+          ".github/agents/README.md": "---\ndescription: How the agents of this repository are organized\n---\n# Our agents\n\nName every agent in kebab-case.\n",
+          ".github/agents/minimal.agent.md": "Profiles named .agent.md need no frontmatter.\n",
+          ".github/agents/tester.agent.md": "---\ndescription: Runs tests in VS Code\ntarget: vscode\n---\nUse the test explorer.\n",
+          ".claude/agents/notes.md": "Notes kept next to the agents, not a profile.\n",
+          ".claude/agents/security-reviewer.md": "---\nname: security-reviewer\ndescription: Reviews for security\n---\nCheck every input for injection.\n",
+          ".github/chatmodes/coder.chatmode.md": "---\ndescription: Legacy coder\n---\nOld rules.\n",
+          ".github/instructions/review.instructions.md": "---\napplyTo: '**/*.ts'\nexcludeAgent: coding-agent\n---\nFlag any use of eval.\n",
+          ".github/instructions/coding.instructions.md": '---\nexcludeAgent: "code-review"\n---\nRun the formatter.\n',
+          ".claude/rules/naming.md": "---\npaths:\n  - src/**\n---\nUse camelCase.\n",
+          ".agents/skills/api-style/SKILL.md": "---\nname: api-style\ndescription: House API style\n---\nBody\n",
+          ".github/prompts/release.prompt.md": "---\ndescription: Cut a release\n---\nSteps\n",
+          ".github/workflows/copilot-setup-steps.yml": "jobs:\n  copilot-setup-steps:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci\n",
+        },
+      },
+    );
+    try {
+      const created = await h.runner.submit({ description: "F", kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      const context = task.context!;
+      assert.deepEqual(context.instructions, [".claude/rules/naming.md", ".github/instructions/coding.instructions.md", ".github/instructions/review.instructions.md"]);
+      assert.deepEqual(context.instructionScopes, [
+        { path: ".claude/rules/naming.md", applyTo: ["src/**"] },
+        { path: ".github/instructions/coding.instructions.md", excludeAgent: "code-review" },
+        { path: ".github/instructions/review.instructions.md", applyTo: ["**/*.ts"], excludeAgent: "coding-agent" },
+      ]);
+      assert.deepEqual(context.skillRoots, [".agents/skills"]);
+      assert.deepEqual(
+        context.agents?.map((agent) => [agent.name, agent.path]),
+        [
+          ["coder", ".github/agents/coder.agent.md"],
+          ["minimal", ".github/agents/minimal.agent.md"],
+          ["tester", ".github/agents/tester.agent.md"],
+          ["security-reviewer", ".claude/agents/security-reviewer.md"],
+        ],
+        "the README, a plain .md file without frontmatter and a legacy chat mode named like a Copilot agent are not profiles",
+      );
+      const noteOf = (name: string) => context.agents?.find((agent) => agent.name === name)?.note;
+      assert.match(noteOf("tester")!, /VS Code only/);
+      assert.match(noteOf("minimal")!, /its name fits no hub role/);
+      const coderProfile = ".github/agents/coder.agent.md";
+      const reviewerProfile = ".claude/agents/security-reviewer.md";
+      assert.deepEqual(context.agentProfiles, {
+        coder: [coderProfile],
+        resolver: [coderProfile],
+        "code-reviewer": [reviewerProfile],
+        "lead-reviewer": [reviewerProfile],
+        "peer-reviewer": [reviewerProfile],
+      });
+      assert.deepEqual(context.prompts, [{ path: ".github/prompts/release.prompt.md", description: "Cut a release" }]);
+      assert.equal(context.setupSteps, ".github/workflows/copilot-setup-steps.yml");
+      assert.ok(!context.guides.includes(".github/workflows/copilot-setup-steps.yml"));
+
+      const [coder] = h.driver.specsFor("coder");
+      const [reviewer] = h.driver.specsFor("code-reviewer");
+      assert.match(coder!.systemPrompt, /agent profile for your role: coder[\s\S]*`api-style`[\s\S]*Always add a changelog entry\./);
+      assert.doesNotMatch(coder!.systemPrompt, /Flag any use of eval|Check every input/);
+      assert.equal(coder!.excludedInstructions, undefined);
+      assert.deepEqual(coder!.skillDirectories, [path.join(coder!.workingDirectory, ".agents/skills")]);
+      assert.match(reviewer!.systemPrompt, /agent profile for your role: security-reviewer[\s\S]*Check every input for injection\./);
+      assert.match(reviewer!.systemPrompt, /<review_instructions path="\.github\/instructions\/review\.instructions\.md" applyTo="\*\*\/\*\.ts">\nFlag any use of eval\./);
+      assert.doesNotMatch(reviewer!.systemPrompt, /Always add a changelog entry/);
+      assert.deepEqual(reviewer!.excludedInstructions, [".github/instructions/coding.instructions.md"]);
+
+      const coderPrompt = h.driver.prompts.coder![0]!;
+      assert.match(coderPrompt, /loaded automatically; follow them\): `\.claude\/rules\/naming\.md` \(for `src\/\*\*`\), `\.github\/instructions\/coding\.instructions\.md`\n/);
+      assert.doesNotMatch(coderPrompt, /review\.instructions\.md/);
+      assert.match(coderPrompt, /`security-reviewer` \(`\.claude\/agents\/security-reviewer\.md`\) - Reviews for security/);
+      assert.match(coderPrompt, /`\.github\/prompts\/release\.prompt\.md` - Cut a release/);
+      assert.match(coderPrompt, /Environment setup for Copilot agents: `\.github\/workflows\/copilot-setup-steps\.yml`/);
+      const reviewerPrompt = h.driver.prompts["code-reviewer"]![0]!;
+      assert.doesNotMatch(reviewerPrompt, /coding\.instructions\.md|Environment setup/);
+
+      const profilesOf = (role: string) => task.agents?.find((agent) => agent.role === role)?.profiles;
+      assert.deepEqual(profilesOf("coder"), [{ name: "coder", path: coderProfile }]);
+      assert.deepEqual(profilesOf("code-reviewer"), [{ name: "security-reviewer", path: reviewerProfile }]);
+      assert.ok(h.store.recentComm({ taskId: task.id }).some((comm) => comm.to === "coder" && /follows the repository's coder agent profile/.test(comm.text)));
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("detects the technologies, their best-practice skills and folder-level instructions", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-context-"));
     try {

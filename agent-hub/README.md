@@ -19,8 +19,9 @@ tests pass.
 Every sub-agent works on **its own branch** (reviewers and the test executor in their own worktree pinned
 to the commit under review/test), and every task has its own branches and worktrees, so **several tasks
 can run on the same repository at the same time** without touching your checkout. Every sub-agent starts
-with the repository's context already set up: its own guidance (instruction files, guides, CI pipelines,
-design docs, skills, build/test commands), the manager's briefing on the repository (Auto tasks), and the
+with the repository's context already set up: its own guidance (instruction files, the repository's
+custom agent profile for its role, guides, CI pipelines, design docs, skills, prompt files, build/test
+commands), the manager's briefing on the repository (Auto tasks), and the
 hub's best-practice skills for its role and for the technologies the repository uses (TypeScript/Node.js,
 .NET, Python, Go, Rust, Java/Kotlin, PowerShell, C/C++). Design and document deliverables are
 **light-themed HTML pages** with Mermaid diagrams, rendered in the UI.
@@ -112,14 +113,17 @@ flowchart LR
    If the planner does not submit a plan, the hub derives the stages from keywords in the request (a
    request to review a named pull request or branch becomes a code review).
 1. **Context**: at the task's base commit the hub looks for instruction files (`AGENTS.md`,
-   `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `CLAUDE.md`, and
-   `AGENTS.md` files in subfolders), guides (`CONTRIBUTING.md`, `ARCHITECTURE.md`, `TESTING.md`,
-   `README.md`, CI pipelines, …), design docs/ADRs, repository skills (`.github/skills`,
-   `.copilot/skills`, `.claude/skills`, `skills`), the technologies in use and build/test commands
-   (package scripts, .NET, Go, Rust, Python, Maven/Gradle, CMake, Makefile, Pester). Root instruction
-   files are loaded by the runtime automatically; the rest is listed in each agent's first prompt (agents
-   are told to read folder-level instructions themselves), repository skills are passed to every agent,
-   and the agents that design, write, review or test code also get the hub's
+   `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `CLAUDE.md`, `GEMINI.md`,
+   `.claude/rules`, and `AGENTS.md` files in subfolders), custom agents (`.github/agents`,
+   `.claude/agents`, legacy `.github/chatmodes`), guides (`CONTRIBUTING.md`, `ARCHITECTURE.md`,
+   `TESTING.md`, `README.md`, CI pipelines, …), design docs/ADRs, repository skills (`.github/skills`,
+   `.agents/skills`, `.claude/skills`, `.copilot/skills`, `skills`), prompt files (`.github/prompts`), the
+   Copilot setup steps workflow, the technologies in use and build/test commands (package scripts, .NET,
+   Go, Rust, Python, Maven/Gradle, CMake, Makefile, Pester). Root instruction files are loaded by the
+   runtime automatically, folder-level ones when an agent reads files in their folder, and the rest is
+   listed in each agent's first prompt. Every agent follows the
+   [custom agent profile for its role](#repository-agents-and-instructions) and gets the repository
+   skills, and the agents that design, write, review or test code also get the hub's
    [best-practice skill](#best-practice-skills) for each detected technology. See the **Context** tab of
    a task.
 2. **Author turn**: the coder (round 1), the comment resolver (rounds with open code comments), the
@@ -563,6 +567,55 @@ Tasks running on the same repository don't affect each other's code or unit test
 - The task list shows **↑ pushed**, **push failed** and **PR #N** badges. The hub never reads or stores
   git or GitHub tokens: pushes use git's credential helper, pull requests the GitHub CLI's sign-in.
 
+## Repository agents and instructions
+
+Every agent follows the Copilot customizations the repository already has, as found at the task's base
+commit (for a code review, at the change's head, as Copilot code review does):
+
+- **Custom agents** (`.github/agents/*.agent.md` or `*.md`, `.claude/agents/*.md`, legacy
+  `.github/chatmodes/*.chatmode.md`; on a name clash the first location wins): each hub role follows the
+  profiles meant for it. A plain `*.md` file counts only when its frontmatter has a `description` (or a
+  `name`), and `README.md` files never do. The profile's instructions (up to 30,000 characters) are added
+  to the agent's own, and the hub's rules win where they conflict. A role uses:
+  1. the profiles assigned to it in their frontmatter, for example
+     `metadata: { agent-hub-roles: "coder, resolver" }`. Use role ids (`planner`, `designer`,
+     `design-reviewer`, `writer`, `doc-reviewer`, `coder`, `resolver`, `code-reviewer`, `executor`,
+     `fixer`, `lead-reviewer`, `peer-reviewer`), their labels (`test-executor`, `comment-resolver`, …),
+     groups (`coding` for the coder and comment resolver, `reviewers` for the code, lead and peer
+     reviewers, `testing` for the test executor and fixer, `all`) or `none`. The lead and peer reviewers
+     fall back to the profiles assigned to the code reviewer, and the comment resolver to the coder's.
+  2. Otherwise, the one profile whose name clearly names the role: `coder`, `developer`, `code-reviewer`,
+     `security-reviewer`, `tester`, `test-fixer`, `planner`, `architect`, `technical-writer`, …
+     - An exact name beats a name that ends with the role, which beats one that only mentions it.
+     - When several profiles fit equally well, none is used.
+     - A profile for writing tests (`unit-test-writer`) fits no role by its name, since writing tests
+       is part of the coder's work.
+     - Profiles for VS Code only (`target: vscode`) and profiles that must be picked by hand
+       (`disable-model-invocation: true`) are used only when assigned.
+
+  The hub keeps the task's models and its own permissions. A profile's `model`, `tools` and `mcp-servers`
+  are not applied; the agent is told to load the skills the profile names.
+- **Instruction files** load the way Copilot loads them for its coding agent. Path-specific files apply
+  to the files they name (`applyTo`, or `paths` in `.claude/rules`). The hub honors `excludeAgent` by
+  role:
+  - Files with `excludeAgent: "coding-agent"` (code review only) are added to the reviewers'
+    instructions and kept from the agents that change code.
+  - Files with `excludeAgent: "code-review"` are unloaded for the reviewers, who are also told to ignore
+    them.
+- **Repository skills** (`.github/skills`, `.agents/skills`, `.claude/skills`, plus `.copilot/skills`
+  and `skills`) are available to every agent.
+- **Prompt files** (`.github/prompts/*.prompt.md`) are listed so that agents read one when their work
+  matches it.
+- **Copilot setup steps** (`.github/workflows/copilot-setup-steps.yml`) are pointed out to the planner
+  and the agents that build and test.
+
+The **Context** tab of a task shows:
+- every custom agent, with the roles that use it or why none does;
+- the scope of each instruction file;
+- the prompt files and the setup steps.
+
+Each agent card shows the profile its agent follows.
+
 ## Best-practice skills
 
 The hub bundles skills in [`skills/`](skills) that apply when a repository has no guidance of its own;
@@ -631,6 +684,9 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
   are fine, and so is `Install-Module -Scope CurrentUser` (module versions install side by side).
 - **Unit test re-runs**: the hub runs the unit test commands a coding agent reports in that agent's own
   worktree, under the same restrictions as the agent's commands (no push, no branch switching, ...).
+- **Repository customizations are instructions only**: a custom agent profile cannot change an agent's
+  model, tools, permissions or MCP servers. The hub reads profiles and instruction files only inside the
+  agent's worktree and ignores links that lead outside it.
 - These are guardrails enforced through the SDK permission callback, **not a sandbox**: author agents
   and the test executor run build/test commands on your machine with your user account. Only register
   repositories you are comfortable letting an agent work on.

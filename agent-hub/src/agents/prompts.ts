@@ -1,4 +1,4 @@
-import { isAutoLoadedInstruction } from "../context.ts";
+import { isAutoLoadedInstruction, type RoleGuidance } from "../context.ts";
 import { docForPrompt } from "../docs.ts";
 import {
   isCodeReviewRole,
@@ -110,6 +110,8 @@ function docReviewRules(format: DocFormat | undefined): string[] {
 export interface SystemPromptOptions {
   /** Format of the document a design/document agent writes or reviews. */
   docFormat?: DocFormat;
+  /** The repository's guidance for the role: its agent profiles and, for reviewers, the code review instructions. */
+  guidance?: RoleGuidance;
 }
 
 /** Rules for change requests the user makes after a task ran (comment IDs U1, U2, ...). */
@@ -129,6 +131,49 @@ const STAY_IN_SCOPE = [
 ];
 
 export function systemPromptFor(role: AgentRole, env: AgentEnvironment, skills: string[] = [], options: SystemPromptOptions = {}): string {
+  return hubSystemPrompt(role, env, skills, options) + repositoryGuidanceBlock(options.guidance);
+}
+
+/** The repository's own guidance for the role: its agent profiles and, for reviewers, its instructions for code review. */
+function repositoryGuidanceBlock(guidance: RoleGuidance | undefined): string {
+  if (!guidance) return "";
+  const lines: string[] = [];
+  for (const profile of guidance.profiles) {
+    const skills = profile.skills?.length
+      ? ` The profile uses these skills; load them with the skill tool when they apply: ${profile.skills.map((skill) => `\`${skill}\``).join(", ")}.`
+      : "";
+    lines.push(
+      "",
+      `## The repository's agent profile for your role: ${profile.name}`,
+      "",
+      `The repository defines how its \`${profile.name}\` agent works (\`${profile.path}\`), and you do that job here: follow the profile's instructions below too. Where they conflict with the hub's rules above (what you may change, the commands you may run, how you hand back your result), the hub's rules win.${skills}`,
+      "",
+      `<repository_agent_profile path="${profile.path}">`,
+      profile.body,
+      "</repository_agent_profile>",
+    );
+  }
+  if (guidance.reviewInstructions.length) {
+    lines.push(
+      "",
+      "## The repository's instructions for code review",
+      "",
+      "The repository wrote these instruction files for reviewers only (`excludeAgent: coding-agent`), so they are not among the instructions loaded for you. Follow each one for the files it applies to.",
+    );
+    for (const file of guidance.reviewInstructions) {
+      lines.push("", `<review_instructions path="${file.path}"${file.applyTo ? ` applyTo="${file.applyTo.join(", ")}"` : ""}>`, file.body, "</review_instructions>");
+    }
+  }
+  if (guidance.excludedInstructions.length) {
+    lines.push(
+      "",
+      `The repository excludes these instruction files from code review (\`excludeAgent: code-review\`): ${guidance.excludedInstructions.map((file) => `\`${file}\``).join(", ")}. They are for the agents that change the code: if they are among your loaded instructions, do not apply them to your review.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[], options: SystemPromptOptions): string {
   const intro =
     "You are an autonomous sub-agent inside Copilot Agent Hub, an automated author <-> reviewer workflow. " +
     "The hub relays your structured results (via your submit tool) to the other agents, iteration by iteration, until the reviewer approves.";
@@ -352,15 +397,31 @@ export function briefingBlock(task: Task): string {
   return text ? ["", "## Manager's briefing on the repository", "", text].join("\n") : "";
 }
 
+/** Roles that build, run or test the code (and the planner, which tells them how). */
+const SETUP_ROLES: ReadonlySet<AgentRole> = new Set(["planner", "coder", "resolver", "executor", "fixer"]);
+
 /** Summarizes the repository guidance the hub discovered, so agents read it before working. */
 export function contextBlock(context: RepoContext | undefined, role: AgentRole): string {
   if (!context) return "";
   const lines = ["", "## Repository context (discovered by the hub)"];
-  const list = (items: string[], max = 12) => items.slice(0, max).map((item) => `\`${item}\``).join(", ") + (items.length > max ? `, … (${items.length - max} more)` : "");
-  const loaded = context.instructions.filter(isAutoLoadedInstruction);
-  const unloaded = context.instructions.filter((file) => !isAutoLoadedInstruction(file));
+  const scopes = new Map((context.instructionScopes ?? []).map((scope) => [scope.path, scope]));
+  const name = (file: string) => {
+    const applyTo = scopes.get(file)?.applyTo ?? [];
+    return `\`${file}\`${applyTo.length ? ` (for ${applyTo.slice(0, 4).map((glob) => `\`${glob}\``).join(", ")}${applyTo.length > 4 ? ", …" : ""})` : ""}`;
+  };
+  const list = (items: string[], max = 12) => items.slice(0, max).map(name).join(", ") + (items.length > max ? `, … (${items.length - max} more)` : "");
+  // Files for code review only reach reviewers through their instructions; reviewers skip the files excluded from code review.
+  const reviewer = isReviewerRole(role);
+  const excluded = (file: string) => {
+    const agent = scopes.get(file)?.excludeAgent;
+    return agent === "coding-agent" || (reviewer && agent === "code-review");
+  };
+  const loaded = context.instructions.filter((file) => isAutoLoadedInstruction(file) && !excluded(file));
+  const unloaded = context.instructions.filter((file) => !isAutoLoadedInstruction(file) && !excluded(file));
+  const reviewOnly = reviewer ? context.instructions.filter((file) => scopes.get(file)?.excludeAgent === "coding-agent") : [];
   if (loaded.length) lines.push(`- Instruction files (loaded automatically; follow them): ${list(loaded)}`);
   if (unloaded.length) lines.push(`- More instruction files (not loaded automatically; read the ones that apply, such as those for the folders you work in, and follow them): ${list(unloaded)}`);
+  if (reviewOnly.length) lines.push(`- Instruction files for code review (included in your system instructions; follow them): ${list(reviewOnly)}`);
   if (context.guides.length) lines.push(`- Guides to read before starting (the relevant ones): ${list(context.guides)}`);
   if (context.designDocs.length) {
     lines.push(
@@ -371,9 +432,34 @@ export function contextBlock(context: RepoContext | undefined, role: AgentRole):
           : `- Existing design docs/ADRs (respect their decisions): ${list(context.designDocs)}`,
     );
   }
+  const agents = context.agents ?? [];
+  const mine = new Set(context.agentProfiles?.[role] ?? []);
+  const profile = (agent: { name: string; path: string; description: string }) => `\`${agent.name}\` (\`${agent.path}\`)${agent.description ? ` - ${agent.description}` : ""}`;
+  if (role === "planner" && agents.length) {
+    lines.push("- Custom agents the repository defines (the hub gives each sub-agent the profiles for its role; name another profile in a team's assignment when its focus fits that team's work):");
+    for (const agent of agents.slice(0, 15)) {
+      const roles = (Object.keys(context.agentProfiles ?? {}) as AgentRole[]).filter((candidate) => context.agentProfiles?.[candidate]?.includes(agent.path));
+      lines.push(`  - ${profile(agent)}; ${roles.length ? `used by: ${roles.map((candidate) => ROLE_LABELS[candidate].toLowerCase()).join(", ")}` : `not used: ${agent.note ?? "no role fits it"}`}`);
+    }
+  } else if (agents.length) {
+    const own = agents.filter((agent) => mine.has(agent.path));
+    const others = agents.filter((agent) => !mine.has(agent.path));
+    if (own.length) lines.push(`- The repository's agent profile for your role (included in your system instructions): ${own.map((agent) => `\`${agent.name}\` (\`${agent.path}\`)`).join(", ")}`);
+    if (others.length) {
+      lines.push("- Other custom agents the repository defines (read a profile when its focus fits your work):");
+      for (const agent of others.slice(0, 8)) lines.push(`  - ${profile(agent)}`);
+    }
+  }
   if (context.skills.length) {
     lines.push("- Repository skills (load with the skill tool when relevant):");
     for (const skill of context.skills.slice(0, 15)) lines.push(`  - \`${skill.name}\`${skill.description ? ` - ${skill.description}` : ""}`);
+  }
+  if (context.prompts?.length) {
+    lines.push("- Prompt files (the repository's instructions for recurring tasks; read one when your work matches it):");
+    for (const prompt of context.prompts.slice(0, 10)) lines.push(`  - \`${prompt.path}\`${prompt.description ? ` - ${prompt.description}` : ""}`);
+  }
+  if (context.setupSteps && SETUP_ROLES.has(role)) {
+    lines.push(`- Environment setup for Copilot agents: \`${context.setupSteps}\` lists the tools and dependencies the project needs; read it and prepare what your work needs before you build or test.`);
   }
   if (context.stack.length) lines.push(`- Stack: ${context.stack.join(", ")}`);
   if (context.validation.length && role !== "designer" && role !== "design-reviewer") {
@@ -794,7 +880,7 @@ export function plannerPrompt(task: Task, context: RepoContext | undefined): str
     "## Plan this task",
     "",
     "Inspect the repository as much as you need to understand what the request involves (structure, relevant code, how it is built and tested).",
-    `Every sub-agent you create starts with the repository context above, the instruction files and the hub's best-practice skills for its role${skills}. Your briefing adds what you learned that is specific to this request.`,
+    `Every sub-agent you create starts with the repository context above, the instruction files, the repository's agent profile for its role (when one fits) and the hub's best-practice skills for its role${skills}. Your briefing adds what you learned that is specific to this request.`,
     "Then call `submit_plan` with the stages to run, your rationale, a concrete assignment for each stage's agents and the briefing.",
     'If the request is to review an existing change (a pull request or a branch), call it with stages ["review"], `review_target` and the reviewers\' focus in `instructions.review` instead.',
   ].join("\n");

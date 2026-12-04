@@ -122,6 +122,11 @@ export interface AgentSpec {
   skillDirectories: string[];
   /** Hub skills that do not apply to this role. */
   disabledSkills: string[];
+  /**
+   * Repository instruction files (repo-relative) that do not apply to this role, which the runtime would load anyway:
+   * for reviewers, those the repository excludes from code review.
+   */
+  excludedInstructions?: string[];
   submit: SubmitChannel;
   observer: AgentObserver;
   askUser: (question: UserQuestion) => Promise<string>;

@@ -6,10 +6,20 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { evaluatePermission, parseGitCommand, splitCommandText } from "../src/agents/policy.ts";
 import { describeTool } from "../src/agents/copilotDriver.ts";
-import { recoveryPrompt, restartNote, systemPromptFor, unitTestFailurePrompt } from "../src/agents/prompts.ts";
+import { recoveryPrompt, restartNote, contextBlock, systemPromptFor, unitTestFailurePrompt } from "../src/agents/prompts.ts";
 import { buildSubmitTools } from "../src/agents/tools.ts";
 import { describeBuild, fingerprint, readBuildInfo } from "../src/build.ts";
-import { loadHubSkills, ROLE_SKILLS, skillsForRole, techSkillsFor } from "../src/context.ts";
+import {
+  assignProfiles,
+  classifyProfileName,
+  frontmatterList,
+  loadHubSkills,
+  readFrontmatter,
+  roleGuidance,
+  ROLE_SKILLS,
+  skillsForRole,
+  techSkillsFor,
+} from "../src/context.ts";
 import { docForPrompt, docForViewer, documentProblem, formatOfPath, isDocumentPath, loadDocTemplates, renderDocTemplate } from "../src/docs.ts";
 import { numstatBetween } from "../src/git.ts";
 import { parseSettingsPatch } from "../src/http/api.ts";
@@ -18,7 +28,7 @@ import { curate, defaultReviewBody, normalizeFinal, normalizeFindings, normalize
 import { commentableLines, formatComment, mainReviewBody, pendingChanges, planPublication, reviewMarkdown } from "../src/review/publish.ts";
 import { parseReviewTarget, pullRequestRef, remoteMatches } from "../src/review/target.ts";
 import { runShellCommand } from "../src/shell.ts";
-import { rolesFor, rolesForStages, stageKindsOf, worksDetached, type CodeReview, type CuratedComment } from "../src/types.ts";
+import { rolesFor, rolesForStages, stageKindsOf, worksDetached, type CodeReview, type ContextAgent, type CuratedComment } from "../src/types.ts";
 import { describeTestRun, testRunEnv } from "../src/workflow/engine.ts";
 import { KeyedMutex } from "../src/util.ts";
 import { pullRequestBase } from "../src/workflow/runner.ts";
@@ -452,6 +462,179 @@ describe("best-practice skills", () => {
     const stacks = ["Node.js", "TypeScript", ".NET", "Python", "Go", "Rust", "Java (Maven)", "JVM (Gradle)", "PowerShell", "C/C++"];
     for (const skill of [...Object.values(ROLE_SKILLS).flat(), ...techSkillsFor(stacks)]) assert.ok(names.includes(skill), `${skill} is missing`);
     assert.equal(techSkillsFor(stacks).length, 8);
+  });
+});
+
+describe("repository agent profiles", () => {
+  test("frontmatter: quoted, folded and literal scalars, flow and block lists, nested maps and comments", () => {
+    const { fields, body } = readFrontmatter(
+      [
+        "---",
+        "name: 'Reviewer'",
+        "description: >-",
+        "  Reviews pull requests",
+        "  for security.",
+        `tools: ['read', "search"]`,
+        "skills:",
+        "  - code-review",
+        "  - secure-coding  # a comment",
+        `applyTo: "src/**/*.ts, **/*.{ts,tsx}"`,
+        "metadata:",
+        "  agent-hub-roles: coder, resolver",
+        `  owner: "team # a"`,
+        "disable-model-invocation: true",
+        "notes: |",
+        "  line one",
+        "    indented",
+        "",
+        "  line three",
+        "url: https://example.com/a#b",
+        "---",
+        "# Body",
+      ].join("\r\n"),
+    );
+    assert.equal(fields.name, "Reviewer");
+    assert.equal(fields.description, "Reviews pull requests for security.");
+    assert.deepEqual(fields.tools, ["read", "search"]);
+    assert.deepEqual(fields.skills, ["code-review", "secure-coding"]);
+    assert.deepEqual(frontmatterList(fields.applyTo), ["src/**/*.ts", "**/*.{ts,tsx}"]);
+    assert.deepEqual(fields.metadata, { "agent-hub-roles": "coder, resolver", owner: "team # a" });
+    assert.equal(fields["disable-model-invocation"], "true");
+    assert.equal(fields.notes, "line one\n  indented\n\nline three");
+    assert.equal(fields.url, "https://example.com/a#b");
+    assert.equal(body, "# Body");
+    assert.deepEqual(readFrontmatter("---\n---\nText"), { fields: {}, body: "Text" });
+    assert.deepEqual(readFrontmatter("# No frontmatter"), { fields: {}, body: "# No frontmatter" });
+    assert.deepEqual(readFrontmatter("---\nmetadata: { agent-hub-roles: [coder, fixer], team: 'a, b' }\n---\n").fields.metadata, { "agent-hub-roles": "[coder, fixer]", team: "a, b" });
+  });
+
+  test("a profile's name says which role it fits, and how clearly", () => {
+    assert.deepEqual(classifyProfileName("code-reviewer"), { kind: "code-reviewer", strength: 3 });
+    assert.deepEqual(classifyProfileName("CodeReviewer"), { kind: "code-reviewer", strength: 3 });
+    assert.deepEqual(classifyProfileName("security-reviewer"), { kind: "code-reviewer", strength: 2 });
+    assert.deepEqual(classifyProfileName("docs-reviewer"), { kind: "doc-reviewer", strength: 3 });
+    assert.deepEqual(classifyProfileName("api-architect"), { kind: "designer", strength: 2 });
+    assert.deepEqual(classifyProfileName("playwright-tester"), { kind: "tester", strength: 2 });
+    assert.deepEqual(classifyProfileName("flaky-test-fixer"), { kind: "test-fixer", strength: 2 });
+    assert.deepEqual(classifyProfileName("pr-comment-resolver"), { kind: "resolver", strength: 3 });
+    assert.deepEqual(classifyProfileName("Copilot Coding Agent"), { kind: "coder", strength: 3 });
+    assert.deepEqual(classifyProfileName("csharp-expert"), { kind: "coder", strength: 1 });
+    assert.equal(classifyProfileName("dotnet-upgrade"), null);
+    // What a writer writes decides its role; writing tests is the coder's job, not a role of its own.
+    assert.equal(classifyProfileName("README"), null);
+    assert.deepEqual(classifyProfileName("readme-reviewer"), { kind: "doc-reviewer", strength: 2 });
+    assert.deepEqual(classifyProfileName("api-docs-writer"), { kind: "writer", strength: 2 });
+    assert.deepEqual(classifyProfileName("code-writer"), { kind: "coder", strength: 2 });
+    assert.deepEqual(classifyProfileName("spec-writer"), { kind: "designer", strength: 2 });
+    assert.equal(classifyProfileName("unit-test-writer"), null);
+    assert.equal(classifyProfileName("test-generator"), null);
+    assert.deepEqual(classifyProfileName("flaky-test-writing-fixer"), { kind: "test-fixer", strength: 2 });
+  });
+
+  test("roles follow the profiles assigned to them, else the one whose name fits best; unused profiles say why", () => {
+    const agent = (name: string, extra: Partial<ContextAgent> = {}): ContextAgent => ({ name, description: "", path: `.github/agents/${name}.agent.md`, ...extra });
+    const agents = [
+      agent("coder"),
+      agent("csharp-expert"),
+      agent("security-reviewer"),
+      agent("performance-reviewer"),
+      agent("plan", { target: "vscode" }),
+      agent("tester", { manualOnly: true }),
+      agent("docs", { roles: ["writer", "doc-reviewer"] }),
+      agent("janitor"),
+    ];
+    const profiles = assignProfiles(agents);
+    assert.deepEqual(profiles, {
+      writer: [".github/agents/docs.agent.md"],
+      "doc-reviewer": [".github/agents/docs.agent.md"],
+      coder: [".github/agents/coder.agent.md"],
+      resolver: [".github/agents/coder.agent.md"],
+    });
+    const note = (name: string) => agents.find((candidate) => candidate.name === name)?.note;
+    assert.equal(note("coder"), undefined);
+    assert.equal(note("docs"), undefined);
+    assert.match(note("csharp-expert")!, /the coder follows coder, whose name fits the role better/);
+    assert.match(note("security-reviewer")!, /fits the code reviewer role as well as performance-reviewer, so none of them is used/);
+    assert.match(note("plan")!, /VS Code only/);
+    assert.match(note("tester")!, /picked by name/);
+    assert.match(note("janitor")!, /fits no hub role/);
+
+    // Explicit assignments win over names and the VS Code target; code reviewers fall back to the code reviewer's.
+    const explicit = [agent("reviewer-x", { roles: ["code-reviewer"] }), agent("lead", { roles: ["lead-reviewer"] }), agent("plan", { target: "vscode", roles: ["planner"] }), agent("reviewer")];
+    assert.deepEqual(assignProfiles(explicit), {
+      planner: [".github/agents/plan.agent.md"],
+      "code-reviewer": [".github/agents/reviewer-x.agent.md"],
+      "lead-reviewer": [".github/agents/lead.agent.md"],
+      "peer-reviewer": [".github/agents/reviewer-x.agent.md"],
+    });
+    assert.equal(explicit[3]!.note, "the code reviewer follows reviewer-x (assigned with metadata agent-hub-roles)");
+  });
+
+  test("agents get their role's profile and reviewers the code review instructions, read safely from their worktree", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-guidance-"));
+    try {
+      const write = (file: string, text: string) => {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), text);
+      };
+      write(".github/agents/coder.agent.md", "---\nname: coder\nskills: [api-style]\n---\nPrefer small functions.\n");
+      write(".github/instructions/review.instructions.md", "---\napplyTo: '**/*.ts'\nexcludeAgent: coding-agent\n---\nFlag any use of eval.\n");
+      write(".github/instructions/style.instructions.md", "---\nexcludeAgent: code-review\n---\nUse tabs.\n");
+      fs.writeFileSync(path.join(path.dirname(root), "outside.md"), "secret");
+      const context = {
+        instructions: [".github/instructions/review.instructions.md", ".github/instructions/style.instructions.md"],
+        guides: [],
+        designDocs: [],
+        skills: [],
+        skillRoots: [],
+        validation: [],
+        stack: [],
+        agents: [
+          { name: "coder", description: "Writes code", path: ".github/agents/coder.agent.md", skills: ["api-style"] },
+          { name: "evil", description: "", path: "../outside.md" },
+        ],
+        agentProfiles: { coder: [".github/agents/coder.agent.md", "../outside.md"], "code-reviewer": ["../outside.md"] },
+        instructionScopes: [
+          { path: ".github/instructions/review.instructions.md", applyTo: ["**/*.ts"], excludeAgent: "coding-agent" as const },
+          { path: ".github/instructions/style.instructions.md", excludeAgent: "code-review" as const },
+        ],
+        discoveredAt: "",
+      };
+      const coder = await roleGuidance(context, "coder", root);
+      assert.deepEqual(coder, {
+        profiles: [{ name: "coder", path: ".github/agents/coder.agent.md", body: "Prefer small functions.", skills: ["api-style"] }],
+        reviewInstructions: [],
+        excludedInstructions: [],
+      });
+      const reviewer = await roleGuidance(context, "code-reviewer", root);
+      assert.deepEqual(reviewer, {
+        profiles: [],
+        reviewInstructions: [{ path: ".github/instructions/review.instructions.md", applyTo: ["**/*.ts"], body: "Flag any use of eval." }],
+        excludedInstructions: [".github/instructions/style.instructions.md"],
+      });
+
+      const env = { worktree: root, branch: "t--coder", taskBranch: "t", baseSha: "a".repeat(40) };
+      const coderPrompt = systemPromptFor("coder", env, [], { guidance: coder });
+      assert.match(coderPrompt, /## The repository's agent profile for your role: coder[\s\S]*the hub's rules win[\s\S]*`api-style`[\s\S]*<repository_agent_profile path="\.github\/agents\/coder\.agent\.md">\nPrefer small functions\.\n<\/repository_agent_profile>/);
+      const reviewerPrompt = systemPromptFor("code-reviewer", { ...env, branch: null }, [], { guidance: reviewer });
+      assert.match(reviewerPrompt, /<review_instructions path="\.github\/instructions\/review\.instructions\.md" applyTo="\*\*\/\*\.ts">\nFlag any use of eval\./);
+      assert.match(reviewerPrompt, /excludes these instruction files from code review[^\n]*style\.instructions\.md/);
+      assert.doesNotMatch(reviewerPrompt, /agent profile for your role/);
+
+      // Authors do not see the review-only file; reviewers see it apart from the loaded ones and skip the coding-only file.
+      const forCoder = contextBlock(context, "coder");
+      assert.match(forCoder, /loaded automatically; follow them\): `\.github\/instructions\/style\.instructions\.md`\n/);
+      assert.doesNotMatch(forCoder, /review\.instructions\.md/);
+      assert.match(forCoder, /agent profile for your role \(included in your system instructions\): `coder`/);
+      const forReviewer = contextBlock(context, "code-reviewer");
+      assert.doesNotMatch(forReviewer, /style\.instructions\.md/);
+      assert.match(forReviewer, /Instruction files for code review \(included in your system instructions; follow them\): `\.github\/instructions\/review\.instructions\.md` \(for `\*\*\/\*\.ts`\)/);
+      assert.match(forReviewer, /Other custom agents[\s\S]*`coder` \(`\.github\/agents\/coder\.agent\.md`\) - Writes code/);
+      assert.match(contextBlock(context, "planner"), /`coder` \(`\.github\/agents\/coder\.agent\.md`\) - Writes code; used by: coder/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(path.join(path.dirname(root), "outside.md"), { force: true });
+    }
   });
 });
 

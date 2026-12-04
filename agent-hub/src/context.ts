@@ -1,7 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { git, readFileAt } from "./git.ts";
-import type { AgentRole, ContextSkill, RepoContext } from "./types.ts";
+import {
+  isReviewerRole,
+  ROLE_LABELS,
+  type AgentRole,
+  type ContextAgent,
+  type ContextPrompt,
+  type ContextSkill,
+  type InstructionScope,
+  type RepoContext,
+} from "./types.ts";
 import { nowIso, truncate } from "./util.ts";
 
 /**
@@ -9,7 +18,10 @@ import { nowIso, truncate } from "./util.ts";
  * runtime from each agent's working directory; the rest is surfaced to agents in their prompt.
  */
 const INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md", ".cursorrules"];
-const AUTO_LOADED_INSTRUCTIONS = /^(AGENTS\.md|CLAUDE\.md|GEMINI\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/.+\.instructions\.md)$/i;
+const AUTO_LOADED_INSTRUCTIONS =
+  /^(AGENTS\.md|CLAUDE\.md|GEMINI\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/.+\.instructions\.md|\.claude\/rules\/.+\.md)$/i;
+/** Path-specific instruction files: `applyTo` (or `paths` in Claude's rules) limits them to some files. */
+const SCOPED_INSTRUCTIONS = /^(\.github\/instructions\/.+\.instructions\.md|\.claude\/rules\/.+\.md)$/i;
 const GUIDE_PATTERNS = [
   /^(\.github\/|docs\/)?CONTRIBUTING\.md$/i,
   /^(docs\/)?ARCHITECTURE\.md$/i,
@@ -22,8 +34,20 @@ const GUIDE_PATTERNS = [
   /^(\.azure-pipelines\/|\.pipelines\/)?azure-pipelines[^/]*\.ya?ml$/i,
 ];
 const DESIGN_DOCS = /^(docs\/)?(design|designs|adr|adrs|rfc|rfcs|decisions|architecture|specs?)\/.+\.(md|html?)$/i;
-const SKILL_ROOTS = [".github/skills", ".copilot/skills", ".claude/skills", "skills"];
+/** Project skill folders: the Copilot runtime's (.github, .agents, .claude), then two the hub also accepts. */
+const SKILL_ROOTS = [".github/skills", ".agents/skills", ".claude/skills", ".copilot/skills", "skills"];
+/** Custom agent profiles: the Copilot runtime's folders, then VS Code's legacy chat modes. */
+const AGENT_PROFILES: Array<{ pattern: RegExp; suffix: RegExp }> = [
+  { pattern: /^\.github\/agents\/[^/]+\.md$/i, suffix: /(\.agent)?\.md$/i },
+  { pattern: /^\.claude\/agents\/[^/]+\.md$/i, suffix: /\.md$/i },
+  { pattern: /^\.github\/chatmodes\/[^/]+\.chatmode\.md$/i, suffix: /\.chatmode\.md$/i },
+];
+/** Documentation kept next to the profiles, not a profile. */
+const README_FILE = /(^|\/)readme\.md$/i;
+const PROMPT_FILES = /^\.github\/prompts\/.+\.prompt\.md$/i;
+const SETUP_STEPS = /^\.github\/workflows\/copilot-setup-steps\.ya?ml$/i;
 const MAX_LISTED = 25;
+const MAX_PROFILES = 30;
 
 /** Skills bundled with the hub, applied when the repository has no guidance of its own. */
 export const ROLE_SKILLS: Record<AgentRole, string[]> = {
@@ -90,20 +114,27 @@ export function loadHubSkills(dir: string): HubSkills {
   return { dir, skills };
 }
 
-/** Scans the repository at a commit for instructions, guides, design docs, skills and build/test commands. */
+/** Scans the repository at a commit for instructions, guides, design docs, skills, agents and build/test commands. */
 export async function discoverContext(repoPath: string, sha: string): Promise<RepoContext> {
   const listing = await git(repoPath, ["ls-tree", "-r", "--name-only", "--full-tree", sha], { maxBuffer: 512 * 1024 * 1024 });
   const files = listing.stdout.split(/\r?\n/).filter(Boolean);
   const lower = new Map(files.map((file) => [file.toLowerCase(), file]));
   const find = (candidate: string) => lower.get(candidate.toLowerCase());
+  const read = async (file: string) => (await readFileAt(repoPath, sha, file)) ?? "";
 
   const instructions = [
     ...INSTRUCTION_FILES.map(find).filter((file): file is string => Boolean(file)),
-    ...files.filter((file) => /^\.github\/instructions\/.+\.instructions\.md$/i.test(file)),
+    ...files.filter((file) => SCOPED_INSTRUCTIONS.test(file)),
     // Folder-level agent instructions (monorepos); the runtime only loads the root one.
     ...files.filter((file) => /.\/AGENTS\.md$/i.test(file)),
   ].slice(0, MAX_LISTED);
-  const guides = GUIDE_PATTERNS.flatMap((pattern) => files.filter((file) => pattern.test(file))).slice(0, MAX_LISTED);
+  const instructionScopes: InstructionScope[] = [];
+  for (const file of instructions.filter((candidate) => SCOPED_INSTRUCTIONS.test(candidate))) {
+    const scope = instructionScope(file, readFrontmatter(await read(file)).fields);
+    if (scope) instructionScopes.push(scope);
+  }
+  const setupSteps = files.find((file) => SETUP_STEPS.test(file));
+  const guides = GUIDE_PATTERNS.flatMap((pattern) => files.filter((file) => pattern.test(file) && file !== setupSteps)).slice(0, MAX_LISTED);
   const designDocs = files.filter((file) => DESIGN_DOCS.test(file)).slice(0, MAX_LISTED);
 
   const skills: ContextSkill[] = [];
@@ -114,13 +145,49 @@ export async function discoverContext(repoPath: string, sha: string): Promise<Re
     if (!found.length) continue;
     skillRoots.push(found[0]!.split("/").slice(0, -2).join("/"));
     for (const file of found) {
-      const meta = parseFrontmatter((await readFileAt(repoPath, sha, file)) ?? "");
+      const meta = parseFrontmatter(await read(file));
       skills.push({ name: meta.name || file.split("/").at(-2)!, description: meta.description, path: file, source: "repo" });
     }
   }
 
+  const agents: ContextAgent[] = [];
+  for (const { pattern, suffix } of AGENT_PROFILES) {
+    for (const file of files.filter((candidate) => pattern.test(candidate) && !README_FILE.test(candidate))) {
+      if (agents.length >= MAX_PROFILES) break;
+      const fileName = file.split("/").at(-1)!;
+      const { fields } = readFrontmatter(await read(file));
+      // A plain .md file is a profile only when its frontmatter says so (Copilot and Claude require a description), so
+      // notes and templates kept in the folder are not taken for agents.
+      if (!/\.(agent|chatmode)\.md$/i.test(fileName) && !frontmatterText(fields.description).trim() && !frontmatterText(fields.name).trim()) continue;
+      const agent = agentProfile(file, fileName.replace(suffix, ""), fields);
+      // A name defined in several places: the Copilot folder wins over Claude's, which wins over a legacy chat mode.
+      if (!agents.some((other) => other.name.toLowerCase() === agent.name.toLowerCase())) agents.push(agent);
+    }
+  }
+  const agentProfiles = assignProfiles(agents);
+
+  const prompts: ContextPrompt[] = [];
+  for (const file of files.filter((candidate) => PROMPT_FILES.test(candidate)).slice(0, MAX_LISTED)) {
+    prompts.push({ path: file, description: parseFrontmatter(await read(file)).description });
+  }
+
   const { validation, stack } = await detectToolchain(repoPath, sha, files, find);
-  return { instructions, guides, designDocs, skills, skillRoots, validation, stack, techSkills: techSkillsFor(stack), discoveredAt: nowIso() };
+  return {
+    instructions,
+    guides,
+    designDocs,
+    skills,
+    skillRoots,
+    validation,
+    stack,
+    techSkills: techSkillsFor(stack),
+    agents,
+    agentProfiles,
+    instructionScopes,
+    prompts,
+    ...(setupSteps ? { setupSteps } : {}),
+    discoveredAt: nowIso(),
+  };
 }
 
 async function detectToolchain(
@@ -194,13 +261,468 @@ async function detectToolchain(
   return { validation: [...new Set(validation)], stack: [...new Set(stack)] };
 }
 
+export type FrontmatterValue = string | string[] | Record<string, string>;
+
+export interface Frontmatter {
+  fields: Record<string, FrontmatterValue>;
+  /** The markdown after the frontmatter. */
+  body: string;
+}
+
+/**
+ * Reads the YAML frontmatter of a markdown file. Supports the subset agent, instruction, prompt and skill files use:
+ * plain and quoted scalars (also continued on indented lines), `|` and `>` block scalars, flow and block lists, and
+ * one level of nested maps (`metadata`).
+ */
+export function readFrontmatter(markdown: string): Frontmatter {
+  const text = markdown.replace(/^\uFEFF/, "");
+  const match = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!match) return { fields: {}, body: text };
+  const lines = (match[1] ?? "").split(/\r?\n/);
+  const fields: Record<string, FrontmatterValue> = {};
+  for (let i = 0; i < lines.length; ) {
+    const key = /^([A-Za-z0-9_][\w.-]*)[ \t]*:(?:[ \t]+(.*))?$/.exec(lines[i++]!);
+    if (!key) continue;
+    // The key's value continues on the following indented, blank or (block list) "- " lines.
+    const block: string[] = [];
+    while (i < lines.length && (/^[ \t]/.test(lines[i]!) || !lines[i]!.trim() || /^-(\s|$)/.test(lines[i]!))) block.push(lines[i++]!);
+    while (block.length && !block.at(-1)!.trim()) block.pop();
+    fields[key[1]!] = frontmatterValue((key[2] ?? "").trim(), block);
+  }
+  return { fields, body: text.slice(match[0].length) };
+}
+
+function frontmatterValue(rest: string, block: string[]): FrontmatterValue {
+  const content = block.filter((line) => line.trim() && !/^\s*#/.test(line));
+  const blockScalar = /^([|>])[+-]?\d*[+-]?(\s+#.*)?$/.exec(rest);
+  if (blockScalar) return foldBlock(blockScalar[1] === ">", block);
+  const flow = (rest: string) => closeFlow([rest, ...content.map((line) => line.trim())].join(" "));
+  if (rest.startsWith("[")) return splitFlow(flow(rest)).map(scalarValue).filter(Boolean);
+  if (rest.startsWith("{")) {
+    const map: Record<string, string> = {};
+    for (const entry of splitFlow(flow(rest))) {
+      const pair = /^([^:]+?)\s*:\s*(.*)$/.exec(entry);
+      if (pair) map[scalarValue(pair[1]!)] = scalarValue(pair[2]!);
+    }
+    return map;
+  }
+  if (rest && !rest.startsWith("#")) return scalarValue([rest, ...content.map((line) => line.trim())].join(" "));
+  if (!content.length) return "";
+  if (/^\s*-(\s|$)/.test(content[0]!)) {
+    return content.filter((line) => /^\s*-(\s|$)/.test(line)).map((line) => scalarValue(line.replace(/^\s*-\s*/, ""))).filter(Boolean);
+  }
+  const indent = indentOf(content[0]!);
+  const map: Record<string, string> = {};
+  for (const line of content) {
+    const pair = indentOf(line) === indent ? /^\s*([^\s:#][^:]*?)\s*:(?:\s+(.*))?$/.exec(line) : null;
+    if (pair) map[scalarValue(pair[1]!)] = scalarValue(pair[2] ?? "");
+  }
+  return map;
+}
+
+const indentOf = (line: string) => /^[ \t]*/.exec(line)![0].length;
+
+function foldBlock(folded: boolean, block: string[]): string {
+  const indent = Math.min(...block.filter((line) => line.trim()).map(indentOf));
+  const lines = block.map((line) => (line.trim() ? line.slice(indent) : ""));
+  if (!folded) return lines.join("\n");
+  let out = "";
+  let breaks = 0;
+  for (const line of lines) {
+    if (!line) {
+      breaks++;
+      continue;
+    }
+    out += out ? (breaks ? "\n".repeat(breaks) : " ") : "";
+    out += line;
+    breaks = 0;
+  }
+  return out;
+}
+
+/** The inside of the flow collection (`[...]` or `{...}`) the text starts with. */
+function closeFlow(text: string): string {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"') i++;
+      else if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[" || ch === "{") depth++;
+    else if ((ch === "]" || ch === "}") && --depth === 0) return text.slice(1, i);
+  }
+  return text.slice(1);
+}
+
+/** Splits on commas outside quotes, brackets and braces (so a glob like `*.{ts,tsx}` stays whole). */
+function splitFlow(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"') i++;
+      else if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[" || ch === "{") depth++;
+    else if (ch === "]" || ch === "}") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+function scalarValue(raw: string): string {
+  const value = raw.trim();
+  if (value.startsWith('"')) {
+    let out = "";
+    for (let i = 1; i < value.length; i++) {
+      const ch = value[i]!;
+      if (ch === '"') break;
+      if (ch === "\\" && i + 1 < value.length) {
+        const next = value[++i]!;
+        out += next === "n" ? "\n" : next === "t" ? "\t" : next;
+      } else out += ch;
+    }
+    return out;
+  }
+  if (value.startsWith("'")) {
+    let out = "";
+    for (let i = 1; i < value.length; i++) {
+      if (value[i] !== "'") out += value[i];
+      else if (value[i + 1] === "'") out += value[i++];
+      else break;
+    }
+    return out;
+  }
+  return value.replace(/(^|\s)#.*$/, "").trim();
+}
+
+/** A frontmatter value as text (lists joined with commas). */
+export function frontmatterText(value: FrontmatterValue | undefined): string {
+  if (typeof value === "string") return value;
+  return Array.isArray(value) ? value.join(", ") : "";
+}
+
+/** A frontmatter value as a list: list items, or a comma-separated scalar split (`applyTo: "src/**, *.{ts,tsx}"`). */
+export function frontmatterList(value: FrontmatterValue | undefined): string[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string") return [];
+  const text = value.trim();
+  return splitFlow(text.startsWith("[") ? closeFlow(text) : text).map(scalarValue).filter(Boolean);
+}
+
+function frontmatterFlag(value: FrontmatterValue | undefined): boolean | undefined {
+  const text = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return ["true", "yes", "on"].includes(text) ? true : ["false", "no", "off"].includes(text) ? false : undefined;
+}
+
 export function parseFrontmatter(markdown: string): { name: string; description: string } {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown);
-  const read = (key: string) => {
-    const line = match?.[1]?.split(/\r?\n/).find((candidate) => candidate.startsWith(`${key}:`));
-    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") : "";
+  const { fields } = readFrontmatter(markdown);
+  return { name: frontmatterText(fields.name).trim(), description: truncate(frontmatterText(fields.description).replace(/\s+/g, " ").trim(), 300) };
+}
+
+/** Where a `.github/instructions` file (`applyTo`, `excludeAgent`) or a Claude rule (`paths`) applies; null when everywhere. */
+function instructionScope(file: string, fields: Record<string, FrontmatterValue>): InstructionScope | null {
+  const applyTo = frontmatterList(/^\.claude\//i.test(file) ? fields.paths : fields.applyTo);
+  const excluded = frontmatterList(fields.excludeAgent).map((agent) => agent.toLowerCase());
+  const excludeAgent = excluded.includes("code-review")
+    ? ("code-review" as const)
+    : excluded.some((agent) => agent === "coding-agent" || agent === "cloud-agent")
+      ? ("coding-agent" as const)
+      : undefined;
+  if (!applyTo.length && !excludeAgent) return null;
+  return { path: file, ...(applyTo.length ? { applyTo } : {}), ...(excludeAgent ? { excludeAgent } : {}) };
+}
+
+/** Whether a path is a custom agent profile the hub reads (it gives the file's content to agents). */
+export function isAgentProfilePath(file: string): boolean {
+  return AGENT_PROFILES.some(({ pattern }) => pattern.test(file)) && !README_FILE.test(file);
+}
+
+/** Whether a path is a path-specific instruction file (it can be scoped to some agents). */
+export function isScopedInstructionPath(file: string): boolean {
+  return SCOPED_INSTRUCTIONS.test(file);
+}
+
+const ALL_ROLES = Object.keys(ROLE_SKILLS) as AgentRole[];
+const CODE_REVIEWERS: AgentRole[] = ["code-reviewer", "lead-reviewer", "peer-reviewer"];
+
+/** Names accepted in `metadata: { agent-hub-roles: ... }`: role ids, role labels and a few groups. */
+const ROLE_NAMES = new Map<string, AgentRole[]>([
+  ...ALL_ROLES.map((role): [string, AgentRole[]] => [role, [role]]),
+  ...ALL_ROLES.map((role): [string, AgentRole[]] => [ROLE_LABELS[role].toLowerCase().replace(/\s+/g, "-"), [role]]),
+  ["all", ALL_ROLES],
+  ["*", ALL_ROLES],
+  ["none", []],
+  ["planning", ["planner"]],
+  ["design", ["designer"]],
+  ["docs", ["writer"]],
+  ["documentation", ["writer"]],
+  ["coding", ["coder", "resolver"]],
+  ["reviewer", CODE_REVIEWERS],
+  ["reviewers", CODE_REVIEWERS],
+  ["code-review", CODE_REVIEWERS],
+  ["tester", ["executor"]],
+  ["testing", ["executor", "fixer"]],
+]);
+
+function agentProfile(file: string, fileName: string, fields: Record<string, FrontmatterValue>): ContextAgent {
+  const metadata = typeof fields.metadata === "object" && !Array.isArray(fields.metadata) ? fields.metadata : {};
+  const assigned = metadata["agent-hub-roles"] ?? metadata["agent-hub-role"] ?? fields["agent-hub-roles"] ?? fields["agent-hub-role"];
+  const names = assigned === undefined ? undefined : frontmatterList(assigned).map((name) => name.toLowerCase().replace(/[\s_]+/g, "-"));
+  const unknown = names?.filter((name) => !ROLE_NAMES.has(name)) ?? [];
+  const target = frontmatterText(fields.target).trim().toLowerCase();
+  const skills = frontmatterList(fields.skills);
+  const tools = frontmatterList(fields.tools);
+  const model = frontmatterText(fields.model).trim();
+  return {
+    name: frontmatterText(fields.name).trim() || fileName,
+    description: truncate(frontmatterText(fields.description).replace(/\s+/g, " ").trim(), 300),
+    path: file,
+    ...(names ? { roles: [...new Set(names.flatMap((name) => ROLE_NAMES.get(name) ?? []))] } : {}),
+    ...(target ? { target } : {}),
+    ...(frontmatterFlag(fields["disable-model-invocation"]) === true || frontmatterFlag(fields.infer) === false ? { manualOnly: true } : {}),
+    ...(skills.length ? { skills } : {}),
+    ...(model ? { model } : {}),
+    ...(tools.length ? { tools } : {}),
+    ...(unknown.length ? { note: `agent-hub-roles names no hub role: ${unknown.join(", ")}` } : {}),
   };
-  return { name: read("name"), description: truncate(read("description"), 300) };
+}
+
+type ProfileKind = "planner" | "designer" | "design-reviewer" | "writer" | "doc-reviewer" | "coder" | "resolver" | "code-reviewer" | "tester" | "test-fixer";
+
+/** The kinds of profile each role follows when the repository does not assign profiles to it, best first. */
+const ROLE_PROFILE_KINDS: Record<AgentRole, ProfileKind[]> = {
+  planner: ["planner"],
+  designer: ["designer"],
+  "design-reviewer": ["design-reviewer"],
+  writer: ["writer"],
+  "doc-reviewer": ["doc-reviewer"],
+  coder: ["coder"],
+  resolver: ["resolver", "coder"],
+  "code-reviewer": ["code-reviewer"],
+  executor: ["tester"],
+  fixer: ["test-fixer", "tester"],
+  "lead-reviewer": ["code-reviewer"],
+  "peer-reviewer": ["code-reviewer"],
+};
+
+/** Profile names that are exactly a kind (its words joined with "-"; "agent" and "copilot" are dropped). */
+const CANONICAL_NAMES: Record<ProfileKind, string[]> = {
+  planner: ["planner", "plan", "planning"],
+  designer: ["designer", "design", "architect", "software-architect", "system-designer"],
+  "design-reviewer": ["design-reviewer", "design-review", "architecture-reviewer"],
+  writer: ["writer", "technical-writer", "tech-writer", "docs-writer", "doc-writer", "documentation-writer", "docs", "documentation"],
+  "doc-reviewer": ["doc-reviewer", "docs-reviewer", "documentation-reviewer", "doc-review", "docs-review"],
+  coder: ["coder", "coding", "code", "developer", "software-engineer", "engineer", "implementer"],
+  resolver: ["resolver", "comment-resolver", "review-comment-resolver", "pr-comment-resolver", "address-comments", "address-pr-comments"],
+  "code-reviewer": ["code-reviewer", "reviewer", "code-review", "review", "pr-reviewer", "pr-review"],
+  tester: ["tester", "test", "tests", "testing", "test-executor", "test-runner", "qa", "test-engineer"],
+  "test-fixer": ["test-fixer", "test-fix", "fix-tests", "tests-fixer", "test-debugger"],
+};
+
+const KIND_LABELS: Record<ProfileKind, string> = {
+  planner: "planner",
+  designer: "designer",
+  "design-reviewer": "design reviewer",
+  writer: "technical writer",
+  "doc-reviewer": "doc reviewer",
+  coder: "coder",
+  resolver: "comment resolver",
+  "code-reviewer": "code reviewer",
+  tester: "test executor",
+  "test-fixer": "test fixer",
+};
+
+const WORDS = {
+  review: new Set(["review", "reviewer", "reviews", "reviewing", "critic", "audit", "auditor"]),
+  design: new Set(["design", "designer", "architect", "architecture", "spec", "specs", "rfc", "adr"]),
+  doc: new Set(["doc", "docs", "documentation", "documenter", "writer", "writing"]),
+  test: new Set(["test", "tests", "tester", "testing", "qa", "e2e"]),
+  fix: new Set(["fix", "fixer", "fixes", "fixing", "debug", "debugger", "debugging", "repair"]),
+  plan: new Set(["plan", "planner", "planning"]),
+  resolve: new Set(["resolve", "resolver", "resolution", "resolving", "comment", "comments"]),
+  code: new Set(["code", "coder", "coding", "developer", "dev", "engineer", "implement", "implementer", "implementation", "programmer", "programming"]),
+  weakCode: new Set(["expert", "specialist"]),
+  /** Words for producing something: what a "writer" writes decides its role. */
+  author: new Set(["writer", "writing", "author", "authoring", "generator", "generate", "generation", "creator", "create"]),
+};
+
+/** The kind of profile a name describes (by its words), and how clearly: 3 exactly, 2 by its last word, 1 by another word. */
+export function classifyProfileName(name: string): { kind: ProfileKind; strength: 1 | 2 | 3 } | null {
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word && word !== "agent" && word !== "copilot");
+  if (!words.length) return null;
+  const joined = words.join("-");
+  for (const kind of Object.keys(CANONICAL_NAMES) as ProfileKind[]) {
+    if (CANONICAL_NAMES[kind].includes(joined)) return { kind, strength: 3 };
+  }
+  const has = (set: Set<string>) => words.some((word) => set.has(word));
+  const head = words.at(-1)!;
+  // Writing tests is part of the coder's work, not a role of its own: no role fits such a profile by its name.
+  if (has(WORDS.test) && has(WORDS.author) && !WORDS.review.has(head) && !WORDS.fix.has(head)) return null;
+  const reviewKind = (): ProfileKind => (has(WORDS.design) ? "design-reviewer" : has(WORDS.doc) || words.includes("readme") ? "doc-reviewer" : "code-reviewer");
+  /** What a writer writes: a design, code, else documentation. */
+  const writing = (): ProfileKind => {
+    const docNouns = words.some((word) => WORDS.doc.has(word) && !WORDS.author.has(word));
+    return has(WORDS.design) ? "designer" : has(WORDS.code) && !docNouns ? "coder" : "writer";
+  };
+  const byHead: ProfileKind | null = WORDS.review.has(head)
+    ? reviewKind()
+    : WORDS.resolve.has(head)
+      ? "resolver"
+      : WORDS.fix.has(head)
+        ? has(WORDS.test) ? "test-fixer" : "coder"
+        : WORDS.test.has(head)
+          ? has(WORDS.fix) ? "test-fixer" : "tester"
+          : WORDS.plan.has(head)
+            ? "planner"
+            : WORDS.design.has(head)
+              ? "designer"
+              : WORDS.doc.has(head)
+                ? WORDS.author.has(head) ? writing() : "writer"
+                : WORDS.code.has(head)
+                  ? "coder"
+                  : null;
+  if (byHead) return { kind: byHead, strength: 2 };
+  const byWord: ProfileKind | null = has(WORDS.review)
+    ? reviewKind()
+    : has(WORDS.test)
+      ? has(WORDS.fix) ? "test-fixer" : "tester"
+      : has(WORDS.plan)
+        ? "planner"
+        : has(WORDS.design)
+          ? "designer"
+          : has(WORDS.doc)
+            ? writing()
+            : has(WORDS.resolve)
+              ? "resolver"
+              : has(WORDS.code) || has(WORDS.fix) || has(WORDS.weakCode)
+                ? "coder"
+                : null;
+  return byWord ? { kind: byWord, strength: 1 } : null;
+}
+
+/**
+ * The profiles each role follows. Profiles assigned to a role in their metadata win (code reviewers and the comment
+ * resolver fall back to those assigned to the code reviewer and coder); otherwise the one profile whose name fits the
+ * role best. VS Code-only profiles and profiles that must be picked by hand are used only when assigned. Records on
+ * each unused profile why it is not used.
+ */
+export function assignProfiles(agents: ContextAgent[]): Partial<Record<AgentRole, string[]>> {
+  const result: Partial<Record<AgentRole, string[]>> = {};
+  const unusedBecause = new Map<ContextAgent, string>();
+  const assigned = (role: AgentRole | null) => (role ? agents.filter((agent) => agent.roles?.includes(role)).map((agent) => agent.path) : []);
+  const matchable = agents.filter((agent) => !agent.roles && agent.target !== "vscode" && !agent.manualOnly);
+  const kinds = new Map(matchable.map((agent) => [agent, classifyProfileName(agent.name)]));
+  for (const role of ALL_ROLES) {
+    const fallback: AgentRole | null = role === "lead-reviewer" || role === "peer-reviewer" ? "code-reviewer" : role === "resolver" ? "coder" : null;
+    const explicit = assigned(role).length ? assigned(role) : assigned(fallback);
+    if (explicit.length) {
+      result[role] = explicit;
+      const kind = ROLE_PROFILE_KINDS[role][0]!;
+      const names = agents.filter((agent) => explicit.includes(agent.path)).map((agent) => agent.name).join(", ");
+      for (const agent of matchable) {
+        if (kinds.get(agent)?.kind === kind && !unusedBecause.has(agent)) unusedBecause.set(agent, `the ${KIND_LABELS[kind]} follows ${names} (assigned with metadata agent-hub-roles)`);
+      }
+      continue;
+    }
+    for (const kind of ROLE_PROFILE_KINDS[role]) {
+      const candidates = matchable.filter((agent) => kinds.get(agent)?.kind === kind);
+      if (!candidates.length) continue;
+      const best = Math.max(...candidates.map((agent) => kinds.get(agent)!.strength));
+      const top = candidates.filter((agent) => kinds.get(agent)!.strength === best);
+      if (top.length === 1) result[role] = [top[0]!.path];
+      for (const agent of candidates) {
+        if (unusedBecause.has(agent)) continue;
+        const others = top.filter((other) => other !== agent).map((other) => other.name).join(", ");
+        unusedBecause.set(
+          agent,
+          top.length === 1
+            ? `the ${KIND_LABELS[kind]} follows ${top[0]!.name}, whose name fits the role better`
+            : `fits the ${KIND_LABELS[kind]} role as well as ${others}, so none of them is used; pick one with metadata agent-hub-roles`,
+        );
+      }
+      break;
+    }
+  }
+  const used = new Set(Object.values(result).flat());
+  for (const agent of agents) {
+    if (used.has(agent.path) || agent.note) continue;
+    agent.note = agent.roles
+      ? "assigned to no hub role"
+      : agent.target === "vscode"
+        ? "for VS Code only (target: vscode); assign it to roles with metadata agent-hub-roles to use it"
+        : agent.manualOnly
+          ? "used only when picked by name (disable-model-invocation); assign it to roles with metadata agent-hub-roles to use it"
+          : (unusedBecause.get(agent) ?? "its name fits no hub role; assign it to roles with metadata agent-hub-roles");
+  }
+  return result;
+}
+
+/** The repository guidance an agent gets in its instructions, read from its worktree when its session starts. */
+export interface RoleGuidance {
+  /** The custom agent profiles for the role, without frontmatter. */
+  profiles: Array<{ name: string; path: string; body: string; skills?: string[] }>;
+  /** Reviewers: the instruction files written for code review only (the runtime does not load them). */
+  reviewInstructions: Array<{ path: string; applyTo?: string[]; body: string }>;
+  /** Reviewers: the instruction files the repository excludes from code review (the runtime loads them anyway). */
+  excludedInstructions: string[];
+}
+
+/** Copilot's limit for an agent profile's prompt. */
+const MAX_PROFILE_CHARS = 30_000;
+const MAX_ROLE_PROFILES_CHARS = 40_000;
+const MAX_REVIEW_INSTRUCTIONS_CHARS = 20_000;
+
+export async function roleGuidance(context: RepoContext | undefined, role: AgentRole, worktree: string): Promise<RoleGuidance> {
+  const guidance: RoleGuidance = { profiles: [], reviewInstructions: [], excludedInstructions: [] };
+  if (!context) return guidance;
+  let budget = MAX_ROLE_PROFILES_CHARS;
+  for (const file of context.agentProfiles?.[role] ?? []) {
+    const agent = context.agents?.find((candidate) => candidate.path === file);
+    if (!agent || !isAgentProfilePath(file) || budget <= 0) continue;
+    const body = truncate(readFrontmatter((await readInside(worktree, file)) ?? "").body.trim(), Math.min(MAX_PROFILE_CHARS, budget));
+    if (!body) continue;
+    budget -= body.length;
+    guidance.profiles.push({ name: agent.name, path: file, body, ...(agent.skills?.length ? { skills: agent.skills } : {}) });
+  }
+  if (!isReviewerRole(role)) return guidance;
+  budget = MAX_REVIEW_INSTRUCTIONS_CHARS;
+  for (const scope of context.instructionScopes ?? []) {
+    if (!isScopedInstructionPath(scope.path)) continue;
+    if (scope.excludeAgent === "code-review") guidance.excludedInstructions.push(scope.path);
+    if (scope.excludeAgent !== "coding-agent" || budget <= 0) continue;
+    const body = truncate(readFrontmatter((await readInside(worktree, scope.path)) ?? "").body.trim(), budget);
+    if (!body) continue;
+    budget -= body.length;
+    guidance.reviewInstructions.push({ path: scope.path, ...(scope.applyTo ? { applyTo: scope.applyTo } : {}), body });
+  }
+  return guidance;
+}
+
+/** Reads a repository file from a worktree; null when missing or when it (or a link in its path) leads outside the worktree. */
+async function readInside(worktree: string, file: string): Promise<string | null> {
+  try {
+    const root = await fs.promises.realpath(worktree);
+    const real = await fs.promises.realpath(path.resolve(worktree, file));
+    const relative = path.relative(root, real);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    return await fs.promises.readFile(real, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 export function describeContext(context: RepoContext): string {
@@ -209,6 +731,8 @@ export function describeContext(context: RepoContext): string {
     context.guides.length ? `${context.guides.length} guide(s)` : null,
     context.designDocs.length ? `${context.designDocs.length} design doc(s)` : null,
     context.skills.length ? `${context.skills.length} repo skill(s)` : null,
+    context.agents?.length ? `${context.agents.length} custom agent(s)` : null,
+    context.prompts?.length ? `${context.prompts.length} prompt file(s)` : null,
     context.validation.length ? `validation: ${context.validation.join(", ")}` : null,
     context.techSkills?.length ? `best practices: ${context.techSkills.join(", ")}` : null,
   ].filter(Boolean);

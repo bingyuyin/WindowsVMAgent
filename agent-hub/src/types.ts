@@ -623,6 +623,8 @@ export interface AgentInfo {
   updatedAt?: string;
   /** Hub best-practice skills the agent was asked to load: its role's plus those for the repository's technologies. */
   skills?: string[];
+  /** The repository's custom agent profiles the agent follows (its role's, from .github/agents or .claude/agents). */
+  profiles?: Array<{ name: string; path: string }>;
   /** How often the manager had to recover this agent (interrupted or restarted a stuck or failed turn). */
   recoveries?: number;
   usage: Usage;
@@ -634,6 +636,45 @@ export interface ContextSkill {
   /** Repository-relative path for repo skills; skill folder name for hub skills. */
   path: string;
   source: "repo" | "hub";
+}
+
+/**
+ * A custom agent the repository defines (a profile in .github/agents, .claude/agents or the legacy .github/chatmodes):
+ * the hub gives the profile's instructions to the agents whose role it fits.
+ */
+export interface ContextAgent {
+  /** Frontmatter `name`, else the file name without .agent.md, .chatmode.md or .md. */
+  name: string;
+  description: string;
+  /** Repository-relative path of the profile. */
+  path: string;
+  /** Hub roles the profile is assigned to explicitly (frontmatter `metadata: { agent-hub-roles: ... }`). */
+  roles?: AgentRole[];
+  /** Frontmatter `target`: a "vscode" profile is for VS Code only, so the hub does not use it on its own. */
+  target?: string;
+  /** `disable-model-invocation: true` (or `infer: false`): used only where it is assigned to a role explicitly. */
+  manualOnly?: boolean;
+  /** Skills the profile asks its agent to use (frontmatter `skills`). */
+  skills?: string[];
+  /** Model and tools the profile names. The hub keeps the models chosen for the task and its own permissions. */
+  model?: string;
+  tools?: string[];
+  /** Why no role uses it although its name fits one (several profiles fit the same role equally well). */
+  note?: string;
+}
+
+/** Where a path-specific instruction file applies (frontmatter `applyTo`) and which Copilot agents it excludes. */
+export interface InstructionScope {
+  path: string;
+  applyTo?: string[];
+  /** "code-review": not for reviewers (written for the coding agent); "coding-agent" (or "cloud-agent"): for reviewers only. */
+  excludeAgent?: "code-review" | "coding-agent";
+}
+
+/** A reusable prompt file the repository defines (.github/prompts/*.prompt.md). */
+export interface ContextPrompt {
+  path: string;
+  description: string;
 }
 
 /** Guidance the hub found in the repository at the task's base commit. */
@@ -648,6 +689,16 @@ export interface RepoContext {
   stack: string[];
   /** Hub best-practice skills for the detected technologies (given to agents that design, write, review or test code). */
   techSkills?: string[];
+  /** Custom agent profiles in the repository (absent for tasks whose context was discovered before they were). */
+  agents?: ContextAgent[];
+  /** The profiles each hub role follows (paths into `agents`): assigned explicitly, or the one whose name clearly fits. */
+  agentProfiles?: Partial<Record<AgentRole, string[]>>;
+  /** Instruction files that apply to some paths only or exclude some agents. */
+  instructionScopes?: InstructionScope[];
+  /** Reusable prompt files. */
+  prompts?: ContextPrompt[];
+  /** The workflow that prepares the environment for Copilot agents (.github/workflows/copilot-setup-steps.yml). */
+  setupSteps?: string;
   discoveredAt: string;
 }
 

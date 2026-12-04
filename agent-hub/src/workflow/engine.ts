@@ -35,7 +35,7 @@ import {
 import { findingsPrompt, finalPrompt, MAX_REVIEW_DIFF, nudgeFor, positionsPrompt, signoffPrompt, type ReviewTurnBase } from "../agents/reviewPrompts.ts";
 import type { ResolvedReviewTarget } from "../review/target.ts";
 import { evaluatePermission } from "../agents/policy.ts";
-import { skillsForRole, type HubSkills } from "../context.ts";
+import { roleGuidance, skillsForRole, type HubSkills } from "../context.ts";
 import { DOC_EXTENSIONS, documentProblem, formatOfPath, isDocumentPath, placeholderProblem, renderDocTemplate, type DocTemplates } from "../docs.ts";
 import type { AgentWorkspace, TaskWorkspace } from "../git.ts";
 import {
@@ -1424,6 +1424,7 @@ export class WorkflowEngine {
     const model = modelFor(task, role);
     const hubNames = (hubSkills?.skills ?? []).map((skill) => skill.name);
     const skills = skillsForRole(role, task.context).filter((name) => hubNames.includes(name));
+    const guidance = await roleGuidance(task.context, role, workingDirectory);
     const handle = await driver.start({
       taskId: task.id,
       role,
@@ -1437,6 +1438,7 @@ export class WorkflowEngine {
         {
           docFormat:
             stageKind && isDocStage(stageKind) ? (this.task.stages.find((stage) => stage.kind === stageKind)?.docFormat ?? "markdown") : undefined,
+          guidance,
         },
       ),
       readOnly,
@@ -1446,16 +1448,20 @@ export class WorkflowEngine {
         ...(hubSkills?.dir ? [hubSkills.dir] : []),
       ],
       disabledSkills: hubNames.filter((name) => !skills.includes(name)),
+      ...(guidance.excludedInstructions.length ? { excludedInstructions: guidance.excludedInstructions } : {}),
       submit: this.submitChannelFor(role, stageKind),
       observer: hooks.observer(role, stageKind),
       askUser: (question) => hooks.askUser(role, question),
       turnTimeoutMs: settings.turnTimeoutMinutes * 60_000,
     });
+    const profiles = guidance.profiles.map((profile) => ({ name: profile.name, path: profile.path }));
     hooks.trackSession(role, handle.sessionId);
     hooks.agent(role, (info) => {
       info.model = model;
       info.sessionId = handle.sessionId;
       info.skills = skills;
+      if (profiles.length) info.profiles = profiles;
+      else delete info.profiles;
     });
     const label = ROLE_LABELS[role].toLowerCase();
     hooks.emit({
@@ -1471,7 +1477,7 @@ export class WorkflowEngine {
       to: role,
       kind: "spawn",
       stage: stageKind,
-      text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
+      text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${profiles.length ? `; follows the repository's ${profiles.map((profile) => profile.name).join(", ")} agent profile${profiles.length > 1 ? "s" : ""}` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
     });
     return handle;
   }

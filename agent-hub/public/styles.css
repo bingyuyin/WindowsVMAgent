@@ -859,6 +859,29 @@ details > summary {
   background: var(--bg-elev-2);
   border: 1px solid var(--border-muted);
 }
+.profile-chip {
+  display: inline-block;
+  margin: 0 4px 2px 0;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font: 600 11.5px var(--mono);
+  color: var(--violet);
+  background: var(--violet-muted);
+  border: 1px solid color-mix(in srgb, var(--violet) 30%, var(--border-muted));
+}
+.scope-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border: 1px solid var(--border-muted);
+}
+.scope-chip.review {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-muted));
+}
 
 .agent-strip {
   display: flex;

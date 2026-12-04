@@ -1147,7 +1147,7 @@ export function taskDetailView(root, { params }) {
   /** One card per sub-agent: role, model, status, own branch/workspace, current assignment and activity. */
   function renderAgents() {
     const byRole = new Map((task.agents ?? []).map((agent) => [agent.role, agent]));
-    const signature = JSON.stringify([task.status, task.agents, task.activity?.text, task.plan?.stages]);
+    const signature = JSON.stringify([task.status, task.agents, task.activity?.text, task.plan?.stages, task.context?.agentProfiles]);
     if (signatures.agents === signature) return;
     signatures.agents = signature;
     if (!task.agents?.length && task.layout !== 2 && !ACTIVE.includes(task.status)) {
@@ -1174,6 +1174,8 @@ export function taskDetailView(root, { params }) {
           const detached = worksDetached(role);
           const tokens = agent ? (agent.usage?.inputTokens ?? 0) + (agent.usage?.outputTokens ?? 0) : 0;
           const skills = agent?.skills ?? ROLE_SKILLS[role];
+          // A started agent shows the profiles its session loaded; before that, the ones its role is mapped to.
+          const profiles = agent?.sessionId ? (agent.profiles ?? []) : profilesForRole(role);
           const recoveries = agent?.recoveries ? ` · recovered ${agent.recoveries}×` : "";
           const workspace = agent?.workspace
             ? agent.workspaceRemoved
@@ -1227,11 +1229,25 @@ export function taskDetailView(root, { params }) {
               ),
               skills.length ? h("dt", {}, "Skills") : null,
               skills.length ? h("dd", { class: "small" }, skills.map((skill) => h("span", { class: "skill-chip" }, skill))) : null,
+              profiles.length ? h("dt", {}, "Profile") : null,
+              profiles.length
+                ? h(
+                    "dd",
+                    { class: "small" },
+                    profiles.map((profile) => h("span", { class: "profile-chip", title: `The repository's agent profile ${profile.path}` }, profile.name)),
+                  )
+                : null,
             ),
           );
         }),
       ),
     );
+  }
+
+  /** The repository's agent profiles the task's context maps the role to. */
+  function profilesForRole(role) {
+    const agents = task.context?.agents ?? [];
+    return (task.context?.agentProfiles?.[role] ?? []).map((file) => ({ name: agents.find((agent) => agent.path === file)?.name ?? file, path: file }));
   }
 
   function modelForRole(role) {
@@ -1717,7 +1733,21 @@ export function taskDetailView(root, { params }) {
         help ? h("p", { class: "muted small" }, help) : null,
         items.length ? h("ul", { class: "context-list" }, items.map((item) => h("li", { class: "mono small" }, item))) : h("p", { class: "muted small" }, "None found."),
       );
-    const empty = !context.instructions.length && !context.guides.length && !context.designDocs.length && !context.skills.length;
+    const scopes = new Map((context.instructionScopes ?? []).map((scope) => [scope.path, scope]));
+    const instruction = (file) => {
+      const scope = scopes.get(file);
+      return h(
+        "li",
+        {},
+        h("span", { class: "mono small" }, file),
+        scope?.applyTo?.length ? h("span", { class: "scope-chip", title: "Applies to the files matching these globs" }, `applies to ${scope.applyTo.join(", ")}`) : null,
+        scope?.excludeAgent === "coding-agent" ? h("span", { class: "scope-chip review", title: "excludeAgent: coding-agent" }, "code review only") : null,
+        scope?.excludeAgent === "code-review" ? h("span", { class: "scope-chip", title: "excludeAgent: code-review" }, "not for code review") : null,
+      );
+    };
+    const agents = context.agents ?? [];
+    const usedBy = (file) => Object.entries(context.agentProfiles ?? {}).filter(([, paths]) => paths.includes(file)).map(([role]) => role);
+    const empty = !context.instructions.length && !context.guides.length && !context.designDocs.length && !context.skills.length && !agents.length && !context.prompts?.length;
     setContent(
       tabBody,
       h(
@@ -1725,14 +1755,54 @@ export function taskDetailView(root, { params }) {
         { class: "card" },
         h("p", { class: "muted small" }, `Discovered at the base commit ${shortSha(task.baseSha)} on ${new Date(context.discoveredAt).toLocaleString()}.`),
         empty ? h("div", { class: "callout callout-info" }, "No repository-specific guidance was found, so the agents follow the code's visible conventions and the hub best-practice skills.") : null,
-        files("Instruction files", context.instructions, "Root instruction files are loaded automatically by the Copilot runtime from each agent's worktree; agents are told to read the others (for example AGENTS.md in subfolders)."),
+        h(
+          "div",
+          { class: "context-section" },
+          h("h3", {}, "Instruction files ", h("span", { class: "count" }, String(context.instructions.length))),
+          h(
+            "p",
+            { class: "muted small" },
+            "The Copilot runtime loads AGENTS.md, CLAUDE.md, GEMINI.md, .github/copilot-instructions.md, .github/instructions and .claude/rules from each agent's worktree; path-specific files apply to the files they name, and an AGENTS.md in a subfolder loads when an agent reads files there. Files for code review only go to the reviewers, and reviewers skip the files excluded from code review.",
+          ),
+          context.instructions.length ? h("ul", { class: "context-list" }, context.instructions.map(instruction)) : h("p", { class: "muted small" }, "None found."),
+        ),
+        h(
+          "div",
+          { class: "context-section" },
+          h("h3", {}, "Custom agents ", h("span", { class: "count" }, String(agents.length))),
+          h(
+            "p",
+            { class: "muted small" },
+            "Agent profiles from .github/agents, .claude/agents and .github/chatmodes. Each role follows the profiles assigned to it with metadata: { agent-hub-roles: … } in their frontmatter, otherwise the one profile whose name clearly fits it (coder, code-reviewer, tester…). The agent gets the profile's instructions on top of its own; the hub keeps the task's models and its own permissions, so a profile's model, tools and MCP servers are not applied.",
+          ),
+          agents.length
+            ? h(
+                "ul",
+                { class: "context-list" },
+                agents.map((agent) => {
+                  const roles = usedBy(agent.path);
+                  return h(
+                    "li",
+                    {},
+                    h("span", { class: "profile-chip" }, agent.name),
+                    " ",
+                    h("span", { class: "mono small" }, agent.path),
+                    agent.description ? h("div", { class: "muted small" }, agent.description) : null,
+                    roles.length
+                      ? h("div", { class: "small" }, "Used by ", roles.map((role) => [roleTag(role), " "]))
+                      : h("div", { class: "muted small" }, `Not used: ${agent.note ?? "no role fits it"}.`),
+                  );
+                }),
+              )
+            : h("p", { class: "muted small" }, context.agents ? "None found." : "Discovered when the task runs again."),
+        ),
         files("Guides", context.guides, "Agents are asked to read the relevant ones before starting."),
         files("Design docs and ADRs", context.designDocs, "Designers follow their format and prior decisions; coders respect them."),
         h(
           "div",
           { class: "context-section" },
           h("h3", {}, "Repository skills ", h("span", { class: "count" }, String(context.skills.length))),
-          h("p", { class: "muted small" }, "Passed to every agent; loaded on demand with the skill tool."),
+          h("p", { class: "muted small" }, "From .github/skills, .agents/skills, .claude/skills, .copilot/skills or skills. Passed to every agent; loaded on demand with the skill tool."),
           context.skills.length
             ? h(
                 "ul",
@@ -1741,12 +1811,34 @@ export function taskDetailView(root, { params }) {
               )
             : h("p", { class: "muted small" }, "None found."),
         ),
+        context.prompts?.length
+          ? h(
+              "div",
+              { class: "context-section" },
+              h("h3", {}, "Prompt files ", h("span", { class: "count" }, String(context.prompts.length))),
+              h("p", { class: "muted small" }, "Reusable prompts from .github/prompts; agents read one when their work matches it."),
+              h(
+                "ul",
+                { class: "context-list" },
+                context.prompts.map((prompt) => h("li", {}, h("span", { class: "mono small" }, prompt.path), prompt.description ? h("span", { class: "muted small" }, ` — ${prompt.description}`) : null)),
+              ),
+            )
+          : null,
         h(
           "div",
           { class: "context-section" },
           h("h3", {}, "Build and test commands"),
           context.validation.length ? h("div", { class: "row wrap" }, context.validation.map((command) => h("code", { class: "cmd" }, command))) : h("p", { class: "muted small" }, "None detected; agents look for them in the repository."),
           context.stack.length ? h("p", { class: "muted small" }, `Stack: ${context.stack.join(", ")}`) : null,
+          context.setupSteps
+            ? h(
+                "p",
+                { class: "small" },
+                "Copilot setup steps: ",
+                h("span", { class: "mono" }, context.setupSteps),
+                h("span", { class: "muted" }, " — the agents that build and test read it to prepare their environment."),
+              )
+            : null,
         ),
         hubSkills,
       ),
