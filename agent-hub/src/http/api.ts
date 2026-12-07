@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Bus, TaskMessage } from "../bus.ts";
 import type { BuildInfo } from "../build.ts";
+import type { ChatService } from "../chat.ts";
 import type { CopilotService, LoginProvider } from "../copilot/service.ts";
 import { docForViewer, escapeHtml } from "../docs.ts";
 import type { RepoService } from "../repos.ts";
@@ -32,12 +33,14 @@ export interface ApiDeps {
   todos: TodoService;
   /** Pushes the data to, and loads it from, `task_data/<name>` branches. */
   sync: DataSync;
+  /** Live chats with a Copilot agent. */
+  chats: ChatService;
   /** The hub's version, commit and UI fingerprint (pages compare it with the one they were loaded with). */
   build: BuildInfo;
 }
 
 export function createApiRouter(deps: ApiDeps): Router {
-  const { store, bus, copilot, runner, repos, todos, sync, build } = deps;
+  const { store, bus, copilot, runner, repos, todos, sync, chats, build } = deps;
   const router = new Router();
 
   router.get("/api/health", () => ({ ok: true, ...build }));
@@ -143,6 +146,31 @@ export function createApiRouter(deps: ApiDeps): Router {
   router.post("/api/sync/push", ({ body }) => sync.push(body));
   router.get("/api/sync/preview", ({ url }) => sync.preview({ repoId: url.searchParams.get("repoId") ?? "", name: url.searchParams.get("name") ?? "" }));
   router.post("/api/sync/load", ({ body }) => sync.load(body));
+
+  // ---- Live chat: talk to a Copilot agent, optionally in a registered repository's folder -------
+  router.get("/api/chats", () => chats.list());
+  // Like task descriptions, chat messages have no length limit.
+  router.post("/api/chats", ({ body }) => chats.create(body), withDescription);
+  router.get("/api/chats/:id", ({ params }) => chats.get(params.id!));
+  router.patch("/api/chats/:id", ({ params, body }) => chats.update(params.id!, body));
+  router.delete("/api/chats/:id", async ({ params }) => {
+    await chats.remove(params.id!);
+    return { ok: true };
+  });
+  router.post("/api/chats/:id/messages", async ({ params, body }) => ({ item: await chats.send(params.id!, body.text) }), withDescription);
+  router.post("/api/chats/:id/stop", ({ params }) => chats.stop(params.id!));
+  router.post("/api/chats/:id/approvals/:itemId", ({ params, body }) => chats.decide(params.id!, params.itemId!, body.decision));
+  // The whole chat (with the text streamed so far), then its changes and the answer as it streams.
+  router.get(
+    "/api/chats/:id/stream",
+    ({ req, res, params }) => {
+      const chat = chats.get(params.id!);
+      const sse = openSse(req, res);
+      sse.onClose(bus.onChat(chat.id, (message) => sse.send(message)));
+      sse.send({ type: "chat", chat, streaming: chats.streamingText(chat.id) });
+    },
+    { raw: true },
+  );
 
   // ---- Tasks -----------------------------------------------------------------------------
   router.get("/api/tasks", () =>

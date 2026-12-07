@@ -6,6 +6,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { TurnTimeoutError } from "../src/agents/driver.ts";
 import { discoverContext, loadHubSkills } from "../src/context.ts";
+import type { ChatService } from "../src/chat.ts";
 import type { CopilotService } from "../src/copilot/service.ts";
 import { loadDocTemplates } from "../src/docs.ts";
 import { createApiRouter } from "../src/http/api.ts";
@@ -1078,6 +1079,7 @@ describe("HTML documents", () => {
         repos: {} as RepoService,
         todos: new TodoService(h.store, h.bus, h.runner),
         sync: new DataSync({ store: h.store, bus: h.bus, runner: h.runner, todos: new TodoService(h.store, h.bus, h.runner), build: { version: "test", commit: null } }),
+        chats: {} as ChatService,
         build: { version: "test", commit: null, ui: "test" },
       }),
     });

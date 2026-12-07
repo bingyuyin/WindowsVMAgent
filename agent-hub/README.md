@@ -31,9 +31,11 @@ and watch each one live: which agent is working, what it is doing right now (pla
 running tests, fixing failures), its latest message, streaming output and tool calls; when it finishes,
 the result. The **To-do** page keeps the work you note down for the agents until it is ready; **Send to
 manager** hands a to-do (or several) to the manager agent, which plans and runs each as an Auto task. The
+**Chat** page is a [live conversation](#live-chat) with a Copilot agent on the model you pick, in one of
+your repositories or in a folder of its own; the agent asks you before it changes anything. The
 **Agents** page shows the same work from the agents' side: a live hierarchy (or pipeline)
 of the manager, the tasks and their sub-agents, and the manager's conversation with them. Everything
-(settings, repositories, to-dos, each task's last state and history) is saved on local disk and survives restarts.
+(settings, repositories, to-dos, chats, each task's last state and history) is saved on local disk and survives restarts.
 **Settings → Data sync** pushes the tasks, to-dos and manager log to a `task_data/<name>` branch of a
 repository's remote and loads them on another machine (merge or replace).
 
@@ -210,6 +212,58 @@ the top bar shows how many to-dos are waiting.
   once the task is no longer queued or running (finished, failed, cancelled or deleted), **↺ Reopen** puts
   the to-do back on the list to change it and send it again as a new task (it remembers where it was last
   sent). Deleting a to-do keeps its task.
+
+## Live chat
+
+The **Chat** page is a live conversation with a Copilot agent, outside of tasks. Use it to ask about a
+repository's code, to have the agent explain, find or change something, or to think something through.
+
+- **New chat**: pick the **model** (any model your account has enabled), a **workspace** and the
+  **access**, then send the first message. The page remembers your choices for the next chat.
+  - **Workspace** is optional, because the Copilot runtime does not need one.
+    - Pick one of your registered repositories and the agent works in its folder. That is your own
+      checkout, not a copy, unlike tasks, which work in worktrees.
+    - With **No workspace**, the agent gets an empty folder of its own (`data/chats/<id>/workspace`),
+      never the hub's folder.
+  - **Access**:
+    - **Ask before changes** (the default): the agent reads the workspace and runs read-only commands
+      freely. It asks you before each file change, each command that can change something, and each
+      read outside the workspace.
+    - **Read-only**: the agent changes nothing. Edits and such commands are refused, so it shows the
+      change for you to apply instead.
+
+    A chat without a workspace may change its own folder freely.
+- **Approvals** appear in the conversation as cards: the file and its diff, or the command, with what the
+  agent says it is for.
+  - Choose **Allow**, **Deny** (the agent is told not to try another way), or **Allow all edits** (or
+    **commands**) **in this chat**.
+  - Some commands are always asked, even after you allowed all commands: those that push, discard
+    changes (`reset --hard`, `checkout`, `restore`, `clean`), rewrite history, delete folders recursively
+    (`rimraf` and .NET's `Delete(…, $true)` too), install tools machine-wide, run an encoded PowerShell
+    command or use files outside the workspace (even if they only read them). The hub recognizes them also
+    when their output is assigned, they run inside another command or through a shell or runner
+    (`cmd /c`, `& $env:ComSpec /c`, `powershell -Command`, `bash -c`, `npx`, `xargs`, `find -exec`,
+    `git submodule foreach`), and it asks about a line too long or complex to follow. It cannot see
+    inside a script the agent writes and runs, though, so allow all commands only when you trust what the
+    chat is doing.
+  - Chips in the chat's header show what you allowed; **×** takes it back. The **Chat** link in the top
+    bar counts the chats that are waiting for your approval.
+- **While the agent answers**, its reply streams in as Markdown, and each tool call shows as it runs:
+  files read, searches, commands. **Stop** ends the answer and denies pending approvals; what the agent
+  wrote so far stays.
+- **Model and access** can change at any time; the change applies from the next message, and the agent
+  is told about a new access.
+- **Rename** or **Delete** a chat. Deleting it removes its Copilot session and its own folder (a folder
+  still in use, for example by a terminal, goes at the next start); a repository's files are left as
+  they are.
+- **Repository guidance**: the agent follows the workspace's instruction files (`AGENTS.md`,
+  `.github/copilot-instructions.md`, …) and can load the workspace's skills. It can also load the hub's
+  general best-practice skills: code review, coding, and one per technology. It has no persistent
+  memory.
+- **Saving and restarts**: chats are saved (`data/chats/<id>/chat.json`) and survive restarts.
+  - The next message resumes the agent's Copilot session.
+  - If that session is gone, a new session starts and gets the conversation so far.
+  - An answer cut off by a restart says so.
 
 ## Requesting changes: the manager re-plans the task
 
@@ -687,6 +741,17 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
 - **Repository customizations are instructions only**: a custom agent profile cannot change an agent's
   model, tools, permissions or MCP servers. The hub reads profiles and instruction files only inside the
   agent's worktree and ignores links that lead outside it.
+- **Live chats** work in the folder you pick, which is your own checkout.
+  - Reads in it are free.
+  - Every file change and every command that can change something waits for your approval, unless you
+    allowed all edits or commands for the chat. Pushes, discarded changes, rewritten history, recursive
+    deletes, machine-wide installs and commands that use files outside the workspace are asked each time
+    anyway.
+  - Writes outside the workspace are refused. Read-only chats change nothing.
+- **Command lines are read the way the shell reads them** (PowerShell on Windows, sh elsewhere), for the
+  task agents' rules as well as for chats, and also as plain text split at separators. A command counts
+  when either reading finds it, so comments, here-strings, escapes, line continuations and commands chained
+  with `;`, `|`, `&&` or `&` don't hide one. A request the hub can't check is refused.
 - These are guardrails enforced through the SDK permission callback, **not a sandbox**: author agents
   and the test executor run build/test commands on your machine with your user account. Only register
   repositories you are comfortable letting an agent work on.
@@ -733,6 +798,8 @@ data/
   tasks/<id>/events.jsonl    timeline (append-only)
   tasks/<id>/doc-rN.html     design/document snapshot for round N (.md for Markdown documents; doc-rN-K.* for further documents)
   backups/<time>-before-<branch>/ the to-do list, counters, manager log and task folders as they were before a data branch replaced them
+  chats/<id>/chat.json       a live chat: its model, workspace, access and conversation
+  chats/<id>/workspace/      the folder of a chat without a repository
   worktrees/<id>/author/     author agents' worktree (or <id>/<role>/ with per-agent worktrees)
   worktrees/<id>/review/     reviewer (and planner) worktree, detached at the reviewed commit
   worktrees/<id>/review-peer/ code review tasks: the peer reviewer's worktree
@@ -757,8 +824,8 @@ repository; its `origin`, or its only remote, holds the branch):
 
 - **Push to a branch**: enter a name (default: this machine's name); the hub pushes to `task_data/<name>`
   every task (`task.json`, timeline and document snapshots), the to-do list, the manager log and the list
-  of repositories. Settings, sign-in data (`copilot-home/`), cloned repositories and worktrees are never
-  pushed. The branch has a history of its own (no common commit with your code) and is written with git
+  of repositories. Settings, sign-in data (`copilot-home/`), live chats, cloned repositories and worktrees
+  are never pushed. The branch has a history of its own (no common commit with your code) and is written with git
   plumbing: your checkout, index and branches are not touched. Pushing again adds a commit on top (nothing
   when the data did not change), so the branch keeps every earlier version; pushes are never forced.
   Pushing to a branch another machine pushed asks first.
@@ -813,10 +880,15 @@ test output. Use a private repository.
 | `GET /api/tasks/:id/review/publish` · `POST /api/tasks/:id/review/publish` | Code review: whether and where it can be published (and pending changes) / publish it or its updates |
 | `GET /api/tasks/:id/review/markdown` | Code review as Markdown |
 | `GET /api/agents/overview?taskId=&limit=` | Manager state and its recent messages with sub-agents |
-| `GET /api/stream` · `GET /api/tasks/:id/stream?after=<seq>` | Server-Sent Events (global incl. manager messages / per task) |
+| `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask` or `read-only`, `text`: the first message); change its `title`, `model`, `access` or `allowed` (`{ edits, commands }`); delete it |
+| `POST /api/chats/:id/messages` · `POST /api/chats/:id/stop` | Send a message (`text`; `409` while the agent answers) / stop the answer |
+| `POST /api/chats/:id/approvals/:itemId` | Answer the agent's request (`decision`: `allow`, `allow-all` or `deny`) |
+| `GET /api/chats/:id/stream` | Server-Sent Events of a chat: the chat with the text streamed so far, then its changes and the answer as it streams |
+| `GET /api/stream` · `GET /api/tasks/:id/stream?after=<seq>` | Server-Sent Events (global incl. manager messages and chat list / per task) |
 
-Mutating requests must send `Content-Type: application/json`. Task and to-do descriptions have no length
-limit: the requests that carry one (`POST /api/tasks`, `POST /api/todos`, `PATCH /api/todos/:id`) may be up to
+Mutating requests must send `Content-Type: application/json`. Task and to-do descriptions and chat messages
+have no length limit: the requests that carry one (`POST /api/tasks`, `POST /api/todos`,
+`PATCH /api/todos/:id`, `POST /api/chats`, `POST /api/chats/:id/messages`) may be up to
 64 MB, other requests up to 1 MB. Requests from a browser page (they carry an
 `Origin`) must also send `X-Hub-UI` with the `ui` fingerprint the page was loaded with; otherwise the hub
 answers `409` with `reload: true` (the page is out of date). Scripts that send no `Origin` are unaffected.
@@ -824,7 +896,7 @@ answers `409` with `reload: true` (the page is out of date). Scripts that send n
 ## Development
 
 ```powershell
-npm test             # node:test – workflow engine (scripted agents + real git), planning, unit-test gate, test execution, code review (discussion, curation, publishing), documents, to-do list, data sync, concurrency and isolation between tasks, manager log, stuck-agent recovery, skills, storage, policy
+npm test             # node:test – workflow engine (scripted agents + real git), planning, unit-test gate, test execution, code review (discussion, curation, publishing), documents, to-do list, live chat, data sync, concurrency and isolation between tasks, manager log, stuck-agent recovery, skills, storage, policy
 npm run typecheck    # tsc for src and tests
 npm run dev          # restart on file changes
 ```
@@ -833,11 +905,12 @@ npm run dev          # restart on file changes
 src/
   main.ts                 wiring and graceful shutdown
   copilot/service.ts      CopilotClient lifecycle, sign-in flows, model catalog
-  agents/                 driver interface, Copilot SDK driver, prompts, submit tools, permission policy
+  agents/                 driver interface, Copilot SDK driver and chat sessions, prompts, submit tools, permission policies (sub-agents, chats)
   workflow/               runner (manager: queue, workspaces, monitoring, resume, review curation), engine (planning, sub-agent loops, unit-test gate, code review discussion, stuck-agent recovery), validation
   review/                 code review: targets (pull requests, branches), the reviewers' discussion rules, publishing (diff anchoring, GitHub CLI)
   http/                   dependency-free router, SSE, API routes, sandboxed document viewer
   build.ts                the hub's version, git commit and UI fingerprint (outdated pages are detected)
+  chat.ts                 live chats: sessions (resumed after restarts), streaming, approvals
   context.ts              repository context discovery and hub skills
   docs.ts                 HTML document templates, validation and viewer preparation
   git.ts                  task/agent workspaces: branches, worktrees, fast-forward, diffs
@@ -846,7 +919,7 @@ src/
   repos.ts
 skills/                   bundled best-practice skills (SKILL.md)
 templates/                light-themed HTML templates for design and document deliverables
-public/                   no-build UI (ES modules): sign-in, models, tasks, task detail, agents, repos, settings
+public/                   no-build UI (ES modules): sign-in, models, tasks, task detail, chat, agents, repos, settings
 test/                     node:test suites
 ```
 

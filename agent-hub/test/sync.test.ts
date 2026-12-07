@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { describe, test } from "node:test";
+import type { ChatService } from "../src/chat.ts";
 import type { CopilotService } from "../src/copilot/service.ts";
 import { DATA_BRANCH_PREFIX, DataSync, dataBranchName, identityOf, parseSnapshot, planLoad, type LocalState, type Snapshot } from "../src/datasync.ts";
 import { createApiRouter } from "../src/http/api.ts";
@@ -482,6 +483,7 @@ describe("data sync", () => {
         repos: {} as RepoService,
         todos: source.todos,
         sync: source.sync,
+        chats: {} as ChatService,
         build: { version: "test", commit: null, ui: "test" },
       }),
     });

@@ -8,6 +8,8 @@ export const state = {
   tasks: new Map(),
   /** The to-do list (GET /api/todos), kept current by the global stream. */
   todos: [],
+  /** Live chats without their conversations (GET /api/chats), kept current by the global stream. */
+  chats: [],
   /** Recent manager <-> sub-agent messages (oldest first). */
   comm: [],
   /** Manager monitoring info: { monitorIntervalSec, lastCheckAt, startedAt }. */
@@ -54,4 +56,17 @@ export function upsertTodo(todo) {
 export function dropTodo(id) {
   state.todos = state.todos.filter((todo) => todo.id !== id);
   notify("todos");
+}
+
+/** Puts a chat (without its conversation) the hub sent into the list. */
+export function upsertChat(chat) {
+  const index = state.chats.findIndex((candidate) => candidate.id === chat.id);
+  state.chats = index >= 0 ? state.chats.map((candidate, i) => (i === index ? chat : candidate)) : [...state.chats, chat];
+  notify("chats");
+}
+
+export function dropChat(id) {
+  if (!state.chats.some((chat) => chat.id === id)) return;
+  state.chats = state.chats.filter((chat) => chat.id !== id);
+  notify("chats", { removed: id });
 }

@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { describe, test } from "node:test";
 import type { PlanSubmissionInput } from "../src/agents/driver.ts";
+import type { ChatService } from "../src/chat.ts";
 import type { CopilotService } from "../src/copilot/service.ts";
 import { createApiRouter } from "../src/http/api.ts";
 import { createHttpServer } from "../src/http/server.ts";
@@ -1014,6 +1015,7 @@ describe("code review over HTTP", () => {
         repos: {} as RepoService,
         todos: new TodoService(h.store, h.bus, h.runner),
         sync: new DataSync({ store: h.store, bus: h.bus, runner: h.runner, todos: new TodoService(h.store, h.bus, h.runner), build }),
+        chats: {} as ChatService,
         build,
       }),
       uiBuild: build.ui,

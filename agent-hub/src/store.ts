@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { MAX_PARALLEL_TASKS, type CommEntry, type NewTaskEvent, type Repo, type Settings, type Task, type TaskEvent, type Todo } from "./types.ts";
+import { MAX_PARALLEL_TASKS, type Chat, type CommEntry, type NewTaskEvent, type Repo, type Settings, type Task, type TaskEvent, type Todo } from "./types.ts";
 import { nowIso } from "./util.ts";
 
 interface HubMeta {
@@ -58,6 +58,8 @@ const TASK_SAVE_DELAY_MS = 250;
 const ARTIFACT_NAME = /^[\w.-]+$/;
 const TASK_ID = /^[\w.-]+$/;
 const TODO_ID = /^TD-\d+$/;
+/** Chat ids name their folders: "c-" and hex digits only. */
+export const CHAT_ID = /^c-[0-9a-f]{6,32}$/;
 
 /**
  * Local-disk persistence in the data folder:
@@ -65,6 +67,8 @@ const TODO_ID = /^TD-\d+$/;
  * - `tasks/<id>/task.json` (last known state of each task), `events.jsonl` (timeline) and artifacts
  *   (document snapshots per review round)
  * - `manager-log.jsonl` (manager <-> sub-agent communication)
+ * - `chats/<id>/chat.json` (each live chat's conversation) and `chats/<id>/workspace` (the folder of a chat
+ *   without a repository)
  *
  * JSON files are replaced atomically (temp file + rename) so a crash never leaves a torn file.
  */
@@ -101,6 +105,8 @@ export class Store {
       managerLogRotated: path.join(this.dataDir, "manager-log.1.jsonl"),
       /** Data set aside when a data branch replaced it (Settings → Data sync). */
       backups: path.join(this.dataDir, "backups"),
+      /** Live chats (not part of Data sync: they stay on this machine). */
+      chats: path.join(this.dataDir, "chats"),
       legacyState: path.join(this.dataDir, "state.json"),
     };
   }
@@ -490,12 +496,74 @@ export class Store {
         { label: "Manager log", path: paths.managerLog, description: "Manager <-> sub-agent communication" },
         { label: "Hub", path: paths.hub, description: "Storage format version, task and to-do counters" },
         { label: "Backups", path: paths.backups, description: "This hub's data as it was before a data branch replaced it (Data sync)" },
+        { label: "Chats", path: paths.chats, description: "Per chat: chat.json (the conversation) and, for a chat without a repository, its workspace folder" },
       ],
       repos: this.repoList.length,
       tasks: this.taskList.length,
       todos: this.todoList.length,
       commEntries: this.commSeq,
     };
+  }
+
+  // ---- Chats ----------------------------------------------------------------------------
+
+  /** The folder of a chat (its conversation, and the workspace of a chat without a repository). */
+  chatDir(id: string): string {
+    if (!CHAT_ID.test(id)) throw new Error(`Invalid chat id: ${id}`);
+    return path.join(this.paths.chats, id);
+  }
+
+  /** Every saved chat, oldest first. */
+  readChats(): Chat[] {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.paths.chats, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const chats: Chat[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !CHAT_ID.test(entry.name)) continue;
+      const chat = readJson<Chat>(path.join(this.paths.chats, entry.name, "chat.json"));
+      if (isObject(chat) && chat.id === entry.name && Array.isArray(chat.items)) chats.push(chat);
+    }
+    return chats.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  writeChat(chat: Chat): void {
+    const dir = this.chatDir(chat.id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJsonAtomic(path.join(dir, "chat.json"), chat);
+  }
+
+  /** Deletes a chat's record, so that it is not loaded again. */
+  deleteChatRecord(id: string): void {
+    fs.rmSync(path.join(this.chatDir(id), "chat.json"), { force: true });
+  }
+
+  /** Deletes a chat's folder; throws while a process still uses it (a terminal or a server started in it). */
+  deleteChatDir(id: string): void {
+    fs.rmSync(this.chatDir(id), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+
+  /** Removes the folders left behind by deleted chats (whose folder was in use then). */
+  pruneChatDirs(keep: ReadonlySet<string>): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.paths.chats, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !CHAT_ID.test(entry.name) || keep.has(entry.name)) continue;
+      try {
+        // A folder with a record (or a damaged one set aside) is not a leftover.
+        if (fs.readdirSync(path.join(this.paths.chats, entry.name)).some((name) => name.startsWith("chat.json"))) continue;
+        this.deleteChatDir(entry.name);
+      } catch {
+        // Still in use: next time.
+      }
+    }
   }
 
   // ---- Flushing -------------------------------------------------------------------------

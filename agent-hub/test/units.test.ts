@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
-import { evaluatePermission, parseGitCommand, splitCommandText } from "../src/agents/policy.ts";
+import { createPermissionPolicy, evaluatePermission, parseGitCommand, splitCommandText } from "../src/agents/policy.ts";
 import { describeTool } from "../src/agents/copilotDriver.ts";
 import { recoveryPrompt, restartNote, contextBlock, systemPromptFor, unitTestFailurePrompt } from "../src/agents/prompts.ts";
 import { buildSubmitTools } from "../src/agents/tools.ts";
@@ -83,10 +83,26 @@ describe("permission policy", () => {
       "git reset --hard HEAD~1",
       "git config --global user.name x",
       "npm test && git push",
+      "$out = git push origin HEAD 2>&1",
+      "git status # make sure it's clean\ngit push origin HEAD",
+      "git add . & git push origin HEAD",
+      "Write-Output a` #b; git push origin HEAD",
+      "Write-Output a<#b ; git push origin HEAD",
+      'Write-Output "$(git log -1 --format="%h #%s")"; git push origin HEAD',
+      ...(process.platform === "win32"
+        ? [
+            "$m = @'\n  '@ don't won't\n'@\ngit push origin HEAD # it's",
+            "Write-Output ${it's}; git push origin HEAD # '",
+            "$msg=@'\nFix: don't crash\n'@\ngit commit -m $msg; git push origin HEAD # it's ready",
+            `$m = @'${" ".repeat(300)}\nit's\n'@\ngit push origin HEAD # '`,
+          ]
+        : []),
+      // Either reading counts: read as plain text, the apostrophe hides where the here-string ends.
+      "$text = @'\nit's (literal); git push origin HEAD\n'@\nWrite-Output $text",
     ]) {
       assert.equal(evaluatePermission(shell(command, git), author).kind, "reject", command);
     }
-    for (const command of ["git status", "git checkout -- src/a.ts", "git commit -m \"push notifications\"", "npm test"]) {
+    for (const command of ["git status", "git checkout -- src/a.ts", "git commit -m \"push notifications\"", "npm test", "git log -1 # what's new", "& git status 2>&1"]) {
       assert.equal(evaluatePermission(shell(command, git), author).kind, "approve-once", command);
     }
   });
@@ -96,6 +112,9 @@ describe("permission policy", () => {
       commandSegments: [{ fullCommandText: "git push", identifier: "git" }],
     });
     assert.equal(evaluatePermission(request, author).kind, "reject");
+    // A request the hub cannot check is refused, not allowed.
+    const malformed = { kind: "shell", commandSegments: [{ identifier: "git" }] } as never;
+    assert.deepEqual(createPermissionPolicy(author)(malformed), { kind: "reject", feedback: "The hub could not check this request. Try a simpler command." });
   });
 
   test("reviewers may chain read-only commands even when the runtime reports one opaque command", () => {

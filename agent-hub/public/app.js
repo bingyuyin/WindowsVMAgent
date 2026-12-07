@@ -1,7 +1,8 @@
 import { get, setUiBuild } from "./lib/api.js";
 import { clear, h, setContent, spinner, toast } from "./lib/dom.js";
-import { mergeComm, needsModels, notify, state, subscribe } from "./lib/store.js";
+import { dropChat, mergeComm, needsModels, notify, state, subscribe, upsertChat } from "./lib/store.js";
 import { agentsView } from "./views/agents.js";
+import { chatView } from "./views/chat.js";
 import { loginView } from "./views/login.js";
 import { modelsView, resetModelsCache } from "./views/models.js";
 import { newTaskView } from "./views/newTask.js";
@@ -15,6 +16,7 @@ const app = document.getElementById("app");
 const nav = document.getElementById("nav");
 const account = document.getElementById("account");
 const todoCount = document.getElementById("todo-count");
+const chatCount = document.getElementById("chat-count");
 
 const ROUTES = [
   { pattern: /^#\/login$/, view: loginView, public: true },
@@ -22,6 +24,7 @@ const ROUTES = [
   { pattern: /^#\/tasks\/new$/, view: newTaskView, nav: "tasks" },
   { pattern: /^#\/tasks\/([\w-]+)$/, view: taskDetailView, nav: "tasks" },
   { pattern: /^#\/tasks$/, view: tasksView, nav: "tasks" },
+  { pattern: /^#\/chat(?:\/([\w-]+))?$/, view: chatView, nav: "chat", wide: true },
   { pattern: /^#\/todos$/, view: todosView, nav: "todos" },
   { pattern: /^#\/agents$/, view: agentsView, nav: "agents", wide: true },
   { pattern: /^#\/repos$/, view: reposView, nav: "repos" },
@@ -81,16 +84,24 @@ function renderAccount() {
 }
 
 async function refreshData() {
-  const [tasks, repos, overview, todos] = await Promise.all([get("/api/tasks"), get("/api/repos"), get("/api/agents/overview?limit=400"), get("/api/todos")]);
+  const [tasks, repos, overview, todos, chats] = await Promise.all([
+    get("/api/tasks"),
+    get("/api/repos"),
+    get("/api/agents/overview?limit=400"),
+    get("/api/todos"),
+    get("/api/chats"),
+  ]);
   state.tasks = new Map(tasks.map((task) => [task.id, task]));
   state.repos = repos;
   state.todos = todos;
+  state.chats = chats;
   state.comm = [];
   mergeComm(overview.comm);
   state.manager = { monitorIntervalSec: overview.monitorIntervalSec, lastCheckAt: overview.lastCheckAt, startedAt: overview.startedAt };
   notify("tasks");
   notify("repos");
   notify("todos");
+  notify("chats");
   notify("comm");
   notify("manager");
 }
@@ -101,6 +112,14 @@ function renderTodoCount() {
   todoCount.hidden = open === 0;
   todoCount.textContent = String(open);
   todoCount.title = `${open} to-do${open === 1 ? "" : "s"} not sent to the manager yet`;
+}
+
+/** The number of chats waiting for the user's approval next to the Chat link. */
+function renderChatCount() {
+  const waiting = state.chats.filter((chat) => chat.pendingApprovals > 0).length;
+  chatCount.hidden = waiting === 0;
+  chatCount.textContent = String(waiting);
+  chatCount.title = `${waiting} chat${waiting === 1 ? "" : "s"} waiting for your approval`;
 }
 
 function connect() {
@@ -158,6 +177,12 @@ function connect() {
         state.todos = data.todos;
         notify("todos");
         break;
+      case "chat":
+        upsertChat(data.chat);
+        break;
+      case "chat-removed":
+        dropChat(data.id);
+        break;
       case "comm":
         if (mergeComm([data.entry]).length) notify("comm", data.entry);
         break;
@@ -188,6 +213,7 @@ subscribe((kind) => {
   if (kind === "auth" || kind === "settings" || kind === "connection") renderAccount();
   if (kind === "auth" || kind === "settings") route();
   if (kind === "todos") renderTodoCount();
+  if (kind === "chats") renderChatCount();
 });
 
 const describeBuild = (build) => (build ? `v${build.version}${build.commit ? ` (${build.commit})` : ""}` : "");

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { describe, test } from "node:test";
+import type { ChatService } from "../src/chat.ts";
 import type { CopilotService } from "../src/copilot/service.ts";
 import { DataSync } from "../src/datasync.ts";
 import { createApiRouter, DESCRIPTION_BODY_BYTES } from "../src/http/api.ts";
@@ -46,6 +47,7 @@ async function serveApi(h: Harness) {
     repos: {} as RepoService,
     todos,
     sync: new DataSync({ store: h.store, bus: h.bus, runner: h.runner, todos, build: { version: "test", commit: null } }),
+    chats: {} as ChatService,
     build: { version: "test", commit: null, ui: "test" },
   });
   const server = createHttpServer({ host: "127.0.0.1", port, publicDir: path.join(import.meta.dirname, "..", "public"), router });

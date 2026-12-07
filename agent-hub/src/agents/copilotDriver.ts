@@ -206,6 +206,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Session names must be <=100 chars with no quotes, control characters, or surrounding spaces. */
-function sessionName(raw: string): string {
+export function sessionName(raw: string): string {
   return truncate(raw.replace(/["\p{Cc}]/gu, " ").replace(/\s+/g, " ").trim(), 100).trim();
 }

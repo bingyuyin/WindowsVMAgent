@@ -797,6 +797,77 @@ export interface Todo {
   syncId?: string;
 }
 
+/** "ask": the agent asks the user before each file change or command that can change something; "read-only": it cannot change anything. */
+export type ChatAccess = "ask" | "read-only";
+export const CHAT_ACCESS: readonly ChatAccess[] = ["ask", "read-only"];
+
+/** Something the chat's agent wants to do that waits for the user's decision. */
+export interface ChatApproval {
+  kind: "edit" | "command" | "read" | "tool";
+  title: string;
+  /** The command, the file's path or the tool's arguments. */
+  detail?: string;
+  /** What the agent says the action is for. */
+  intention?: string;
+  /** Edits: the change as a unified diff (truncated). */
+  diff?: string;
+  /** Why the action needs the user's approval even when they allowed all commands (it pushes, discards changes, …). */
+  warning?: string;
+  /** The user may allow all edits (or commands) for the rest of the chat instead of each one. */
+  allowAll?: "edits" | "commands";
+  status: "pending" | "allowed" | "denied" | "cancelled";
+  decidedAt?: string;
+}
+
+/** One entry of a chat's conversation. */
+export interface ChatItem {
+  id: string;
+  kind: "user" | "assistant" | "tool" | "approval" | "error" | "info";
+  at: string;
+  /** user, assistant, error and info entries. */
+  text?: string;
+  /** Assistant entries: the model that wrote it, and the id of the message whose deltas streamed it. */
+  model?: string;
+  messageId?: string;
+  tool?: { name: string; label: string; status: "running" | "done" | "failed"; error?: string };
+  approval?: ChatApproval;
+}
+
+export interface ChatUsage {
+  inputTokens: number;
+  outputTokens: number;
+  /** Sum of model billing multipliers reported by the runtime (premium requests). */
+  premiumRequests: number;
+}
+
+/** A live chat with a Copilot agent, optionally in a registered repository's folder. */
+export interface Chat {
+  id: string;
+  /** The first line of the first message, until the user renames the chat. */
+  title: string;
+  model: string;
+  /** The registered repository the chat works in; absent when the user picked no workspace. */
+  repoId?: string;
+  repoName?: string;
+  /** The agent's working directory: the repository's checkout, or the chat's own empty folder. */
+  workspace: string;
+  access: ChatAccess;
+  /** What the user allowed for the rest of the chat without being asked each time. */
+  allowed: { edits: boolean; commands: boolean };
+  /** The Copilot session that holds the conversation (resumed after a hub restart). */
+  sessionId: string;
+  status: "idle" | "running";
+  /** What the agent is doing right now (its intent or current tool). */
+  activity?: string;
+  createdAt: string;
+  updatedAt: string;
+  usage: ChatUsage;
+  items: ChatItem[];
+}
+
+/** A chat without its conversation, for the list. */
+export type ChatSummary = Omit<Chat, "items"> & { messages: number; lastMessage?: string; pendingApprovals: number };
+
 export interface Task {
   id: string;
   title: string;

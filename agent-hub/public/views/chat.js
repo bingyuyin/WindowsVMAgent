@@ -1,0 +1,531 @@
+import { del, get, patch, post } from "../lib/api.js";
+import { chip, compactNumber, confirmDialog, h, relTime, setContent, spinner, toast } from "../lib/dom.js";
+import { renderDiff, renderMarkdown } from "../lib/markdown.js";
+import { dropChat, state, subscribe, upsertChat } from "../lib/store.js";
+import { loadModels, modelOptions } from "./models.js";
+
+/** The choices a new chat starts with: the ones used last time. */
+const PREFS = { model: "agent-hub.chat-model", repo: "agent-hub.chat-repo", access: "agent-hub.chat-access" };
+const ACCESS = {
+  ask: {
+    label: "Ask before changes",
+    help: "The agent reads the workspace freely and asks you before it changes a file or runs a command that can change something.",
+  },
+  "read-only": { label: "Read-only", help: "The agent reads files and runs read-only commands; it cannot change anything." },
+};
+const ALLOW_ALL = { edits: "Allow all edits in this chat", commands: "Allow all commands in this chat" };
+const APPROVAL_STATUS = { allowed: ["Allowed", "success"], denied: ["Denied", "danger"], cancelled: ["Cancelled", "neutral"] };
+
+const pref = (key) => {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+};
+const savePref = (key, value) => {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Private mode: the choice is just not remembered.
+  }
+};
+
+/** Live chat: the chats on the left; a new chat or a conversation on the right. */
+export function chatView(root, { params }) {
+  const chatId = params?.[0] ?? null;
+  const list = h("nav", { class: "chat-list", "aria-label": "Chats" });
+  const main = h("section", { class: "chat-main" });
+  root.append(
+    h(
+      "div",
+      { class: "chat-layout" },
+      h("aside", { class: "chat-sidebar" }, h("a", { class: "btn btn-primary btn-block", href: "#/chat" }, "+ New chat"), list),
+      main,
+    ),
+  );
+  const unsubscribe = subscribe((kind) => {
+    if (kind === "chats") renderList();
+  });
+  renderList();
+  const closeConversation = chatId ? openChat(main, chatId) : newChat(main);
+  return () => {
+    unsubscribe();
+    closeConversation();
+  };
+
+  function renderList() {
+    const chats = [...state.chats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    setContent(
+      list,
+      chats.length
+        ? chats.map((chat) =>
+            h(
+              "a",
+              { class: `chat-list-item ${chat.id === chatId ? "active" : ""}`, href: `#/chat/${chat.id}`, "aria-current": chat.id === chatId ? "page" : null },
+              h(
+                "div",
+                { class: "chat-list-title" },
+                chat.status === "running" ? h("span", { class: "chat-dot", title: "Answering" }) : null,
+                h("span", { class: "ellipsis" }, chat.title),
+              ),
+              h("div", { class: "muted small ellipsis" }, `${chat.repoName ?? "No workspace"} · ${chat.model} · ${relTime(chat.updatedAt)}`),
+              chat.pendingApprovals ? h("span", { class: "chip chip-attention" }, "Needs your approval") : null,
+            ),
+          )
+        : h("p", { class: "muted small chat-list-empty" }, "No chats yet."),
+    );
+  }
+}
+
+/** A chat that has not started yet: workspace, access and model, then the first message. */
+function newChat(main) {
+  const modelSelect = h("select", { class: "input input-sm", "aria-label": "Model", title: "Model" });
+  const repoSelect = h("select", { class: "input" });
+  const accessSelect = h(
+    "select",
+    { class: "input" },
+    Object.entries(ACCESS).map(([value, { label }]) => h("option", { value }, label)),
+  );
+  const repoHelp = h("small", { class: "muted" });
+  const accessHelp = h("small", { class: "muted" });
+  const text = composerInput("Ask Copilot anything… (Enter to send, Shift+Enter for a new line)");
+  const sendButton = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
+  const form = h("form", { class: "chat-composer", onsubmit: start }, text, h("div", { class: "chat-toolbar" }, modelSelect, h("span", { class: "grow" }), sendButton));
+  text.addEventListener("keydown", sendOnEnter(form));
+  setContent(
+    main,
+    h(
+      "div",
+      { class: "chat-header" },
+      h(
+        "div",
+        { class: "grow" },
+        h("h1", {}, "New chat"),
+        h("p", { class: "muted small" }, "Chat live with a Copilot agent. Pick a model and, if the agent should work on code, one of your registered repositories."),
+      ),
+    ),
+    h(
+      "div",
+      { class: "chat-setup" },
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Workspace (optional)"), repoSelect, repoHelp),
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Access"), accessSelect, accessHelp),
+    ),
+    h(
+      "div",
+      { class: "chat-messages" },
+      h(
+        "div",
+        { class: "chat-empty muted" },
+        h("p", {}, "Ask about the code, have the agent explain, find or fix something, or just think out loud with it."),
+        h("p", { class: "small" }, "The answer streams in as the agent writes it; you see each file it reads and command it runs."),
+      ),
+    ),
+    form,
+  );
+
+  const savedRepo = pref(PREFS.repo);
+  setContent(
+    repoSelect,
+    h("option", { value: "" }, "No workspace (an empty folder of its own)"),
+    state.repos.map((repo) => h("option", { value: repo.id, selected: repo.id === savedRepo }, `${repo.name} — ${repo.path}`)),
+  );
+  accessSelect.value = ACCESS[pref(PREFS.access)] ? pref(PREFS.access) : "ask";
+  const describe = () => {
+    const repo = state.repos.find((candidate) => candidate.id === repoSelect.value);
+    repoHelp.textContent = repo
+      ? `The agent works in ${repo.path}: your own checkout, not a copy.`
+      : state.repos.length
+        ? "The agent gets an empty folder of its own. Pick a repository for questions and changes about its code."
+        : "The agent gets an empty folder of its own. Register a repository to chat about its code.";
+    accessHelp.textContent = ACCESS[accessSelect.value].help;
+  };
+  repoSelect.addEventListener("change", describe);
+  accessSelect.addEventListener("change", describe);
+  describe();
+  fillModels(modelSelect, pref(PREFS.model) || state.settings?.authorModel, sendButton);
+  text.focus();
+  return () => undefined;
+
+  async function start(event) {
+    event.preventDefault();
+    const message = text.value;
+    if (!message.trim()) {
+      text.focus();
+      return;
+    }
+    if (!modelSelect.value) {
+      toast("Choose a model first", "error");
+      return;
+    }
+    sendButton.disabled = true;
+    try {
+      const chat = await post("/api/chats", { model: modelSelect.value, repoId: repoSelect.value || undefined, access: accessSelect.value, text: message });
+      savePref(PREFS.model, modelSelect.value);
+      savePref(PREFS.repo, repoSelect.value);
+      savePref(PREFS.access, accessSelect.value);
+      location.hash = `#/chat/${chat.id}`;
+    } catch (error) {
+      toast(error.message, "error");
+      sendButton.disabled = false;
+    }
+  }
+}
+
+/** A conversation, kept live by the chat's own stream. Returns the function that closes it. */
+function openChat(main, chatId) {
+  const url = `/api/chats/${encodeURIComponent(chatId)}`;
+  let chat = null;
+  let closed = false;
+  /** The element of each item, and of each answer still streaming (by message id). */
+  const elements = new Map();
+  const streams = new Map();
+  const title = h("h1", { class: "chat-title ellipsis" });
+  const meta = h("div", { class: "row wrap chat-meta" });
+  const messages = h("div", { class: "chat-messages", role: "log", "aria-live": "polite" }, spinner("Loading the chat…"));
+  const working = h("div", { class: "chat-working" });
+  const text = composerInput("Message the agent… (Enter to send, Shift+Enter for a new line)");
+  const modelSelect = h("select", { class: "input input-sm", "aria-label": "Model", title: "Model (from the next message)", onchange: () => update({ model: modelSelect.value }) });
+  const accessSelect = h(
+    "select",
+    { class: "input input-sm", "aria-label": "Access", onchange: () => update({ access: accessSelect.value }) },
+    Object.entries(ACCESS).map(([value, { label }]) => h("option", { value }, label)),
+  );
+  const sendButton = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
+  const stopButton = h("button", { class: "btn btn-danger-outline", type: "button", hidden: true, onclick: stop }, "Stop");
+  const form = h(
+    "form",
+    { class: "chat-composer", onsubmit: send },
+    text,
+    h("div", { class: "chat-toolbar" }, modelSelect, accessSelect, h("span", { class: "grow" }), stopButton, sendButton),
+  );
+  text.addEventListener("keydown", sendOnEnter(form));
+  setContent(
+    main,
+    h(
+      "div",
+      { class: "chat-header" },
+      h("div", { class: "grow chat-heading" }, title, meta),
+      h(
+        "div",
+        { class: "row" },
+        h("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: rename }, "Rename"),
+        h("button", { class: "btn btn-sm btn-ghost-danger", type: "button", onclick: remove }, "Delete"),
+      ),
+    ),
+    messages,
+    form,
+  );
+
+  const source = new EventSource(`${url}/stream`);
+  source.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    switch (data.type) {
+      case "chat":
+        load(data.chat, data.streaming);
+        break;
+      case "meta":
+        if (chat) applyMeta(data.chat);
+        break;
+      case "item":
+        if (chat) upsertItem(data.item);
+        break;
+      case "delta":
+        if (chat) onDelta(data.messageId, data.text);
+        break;
+    }
+  };
+  source.onerror = () => {
+    if (chat || closed) return;
+    // The stream reconnects by itself; a chat that does not exist never loads.
+    get(url).catch((error) => {
+      if (error.status === 404) gone("This chat does not exist; it may have been deleted.");
+    });
+  };
+  const unsubscribe = subscribe((kind, payload) => {
+    if (kind === "chats" && payload?.removed === chatId) gone("This chat was deleted.");
+  });
+  fillModels(modelSelect, null, null).then(() => chat && renderMeta());
+  text.focus();
+  return close;
+
+  function close() {
+    closed = true;
+    source.close();
+    unsubscribe();
+    for (const stream of streams.values()) cancelAnimationFrame(stream.frame);
+  }
+
+  function gone(message) {
+    close();
+    setContent(main, h("div", { class: "chat-empty" }, h("p", {}, message), h("a", { class: "btn", href: "#/chat" }, "Start a new chat")));
+  }
+
+  /** The whole chat (when the stream connects or reconnects). */
+  function load(full, streaming) {
+    chat = full;
+    elements.clear();
+    for (const stream of streams.values()) cancelAnimationFrame(stream.frame);
+    streams.clear();
+    setContent(messages, full.items.map((item) => track(item, renderItem(item))), working);
+    for (const [messageId, textSoFar] of Object.entries(streaming ?? {})) onDelta(messageId, textSoFar);
+    renderMeta();
+    messages.scrollTop = messages.scrollHeight;
+  }
+
+  function track(item, element) {
+    elements.set(item.id, element);
+    return element;
+  }
+
+  function applyMeta(summary) {
+    const { messages: _count, lastMessage: _last, pendingApprovals: _pending, ...fields } = summary;
+    chat = { ...chat, ...fields, items: chat.items };
+    renderMeta();
+  }
+
+  function renderMeta() {
+    const running = chat.status === "running";
+    title.textContent = chat.title;
+    const tokens = (chat.usage?.inputTokens ?? 0) + (chat.usage?.outputTokens ?? 0);
+    setContent(
+      meta,
+      chip(chat.repoName ? `Workspace: ${chat.repoName}` : "No workspace", "outline", chat.workspace),
+      chat.allowed?.edits ? allowance("Edits allowed", { edits: false }) : null,
+      chat.allowed?.commands ? allowance("Commands allowed", { commands: false }) : null,
+      tokens ? h("span", { class: "muted small", title: `${chat.usage.inputTokens} in / ${chat.usage.outputTokens} out` }, `${compactNumber(tokens)} tokens`) : null,
+    );
+    if (![...modelSelect.options].some((option) => option.value === chat.model)) modelSelect.append(h("option", { value: chat.model }, chat.model));
+    modelSelect.value = chat.model;
+    accessSelect.value = chat.access;
+    sendButton.hidden = running;
+    stopButton.hidden = !running;
+    working.hidden = !running;
+    setContent(working, running ? spinner(chat.activity || "Thinking…") : null);
+  }
+
+  /** What the user allowed for the rest of the chat, with a button to be asked again. */
+  function allowance(label, revoke) {
+    return h(
+      "span",
+      { class: "chip chip-attention" },
+      label,
+      h("button", { class: "chip-x", type: "button", title: "Ask me again", "aria-label": `Stop: ${label}`, onclick: () => update({ allowed: revoke }) }, "×"),
+    );
+  }
+
+  function upsertItem(item) {
+    const stick = nearBottom();
+    const index = chat.items.findIndex((candidate) => candidate.id === item.id);
+    if (index >= 0) chat.items[index] = item;
+    else chat.items.push(item);
+    const element = renderItem(item);
+    const existing = elements.get(item.id);
+    const stream = item.messageId ? streams.get(item.messageId) : null;
+    if (existing) existing.replaceWith(element);
+    else if (stream) stream.element.replaceWith(element);
+    else messages.insertBefore(element, working);
+    if (stream) {
+      cancelAnimationFrame(stream.frame);
+      streams.delete(item.messageId);
+    }
+    elements.set(item.id, element);
+    if (stick) messages.scrollTop = messages.scrollHeight;
+  }
+
+  /** Text of an answer as it streams (rendered at most once per frame). */
+  function onDelta(messageId, delta) {
+    let stream = streams.get(messageId);
+    if (!stream) {
+      const body = h("div", { class: "chat-bubble" });
+      stream = { element: h("div", { class: "chat-msg chat-assistant streaming" }, body), body, text: "", frame: 0 };
+      streams.set(messageId, stream);
+      messages.insertBefore(stream.element, working);
+    }
+    stream.text += delta;
+    if (stream.frame) return;
+    const current = stream;
+    current.frame = requestAnimationFrame(() => {
+      current.frame = 0;
+      const stick = nearBottom();
+      setContent(current.body, renderMarkdown(current.text));
+      if (stick) messages.scrollTop = messages.scrollHeight;
+    });
+  }
+
+  function nearBottom() {
+    return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80;
+  }
+
+  function renderItem(item) {
+    switch (item.kind) {
+      case "user":
+        return h("div", { class: "chat-msg chat-user" }, h("div", { class: "chat-bubble" }, item.text));
+      case "assistant":
+        return h(
+          "div",
+          { class: "chat-msg chat-assistant" },
+          h("div", { class: "chat-bubble" }, renderMarkdown(item.text), item.model ? h("div", { class: "chat-msg-meta muted small" }, item.model) : null),
+        );
+      case "tool": {
+        const tool = item.tool;
+        return h(
+          "div",
+          { class: `chat-tool ${tool.status}` },
+          h("span", { class: "chat-tool-icon", "aria-hidden": "true" }, tool.status === "running" ? h("span", { class: "spinner" }) : tool.status === "done" ? "✓" : "✗"),
+          h("span", { class: "mono ellipsis", title: tool.label }, tool.label),
+          tool.error ? h("span", { class: "chat-tool-error ellipsis", title: tool.error }, tool.error) : null,
+        );
+      }
+      case "approval":
+        return approvalCard(item);
+      case "error":
+        return h("div", { class: "callout callout-danger chat-note" }, item.text);
+      default:
+        return h("div", { class: "chat-info muted small" }, item.text);
+    }
+  }
+
+  function approvalCard(item) {
+    const approval = item.approval;
+    const pending = approval.status === "pending";
+    const [statusLabel, statusClass] = APPROVAL_STATUS[approval.status] ?? ["Waiting for you", "attention"];
+    const buttons = pending
+      ? [
+          h("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => decide("allow") }, "Allow"),
+          approval.allowAll ? h("button", { class: "btn btn-sm", type: "button", onclick: () => decide("allow-all") }, ALLOW_ALL[approval.allowAll]) : null,
+          h("button", { class: "btn btn-sm btn-danger-outline", type: "button", onclick: () => decide("deny") }, "Deny"),
+        ].filter(Boolean)
+      : [];
+    return h(
+      "div",
+      { class: `chat-approval ${approval.status}` },
+      h("div", { class: "chat-approval-head" }, h("strong", {}, approval.title), chip(statusLabel, statusClass)),
+      approval.intention ? h("div", { class: "muted small" }, approval.intention) : null,
+      approval.detail && approval.kind === "command" ? h("pre", { class: "chat-command" }, approval.detail) : null,
+      approval.detail && (approval.kind === "read" || approval.kind === "tool") ? h("pre", { class: "chat-command" }, approval.detail) : null,
+      approval.warning ? h("div", { class: "callout callout-warning small" }, approval.warning, " You approve it on its own, even when you allowed all commands.") : null,
+      approval.diff ? h("details", { class: "chat-diff", open: pending }, h("summary", { class: "small" }, "The change"), renderDiff(withFileHeader(approval))) : null,
+      buttons.length ? h("div", { class: "row wrap" }, buttons) : null,
+    );
+
+    async function decide(decision) {
+      for (const button of buttons) button.disabled = true;
+      try {
+        applyMeta(await post(`${url}/approvals/${encodeURIComponent(item.id)}`, { decision }));
+      } catch (error) {
+        toast(error.message, "error");
+        for (const button of buttons) button.disabled = false;
+      }
+    }
+  }
+
+  async function send(event) {
+    event.preventDefault();
+    if (!chat || chat.status === "running") return;
+    const message = text.value;
+    if (!message.trim()) return;
+    sendButton.disabled = true;
+    try {
+      await post(`${url}/messages`, { text: message });
+      text.value = "";
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      sendButton.disabled = false;
+      text.focus();
+    }
+  }
+
+  async function stop() {
+    stopButton.disabled = true;
+    try {
+      applyMeta(await post(`${url}/stop`, {}));
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      stopButton.disabled = false;
+    }
+  }
+
+  async function update(fields) {
+    try {
+      const summary = await patch(url, fields);
+      applyMeta(summary);
+      upsertChat(summary);
+    } catch (error) {
+      toast(error.message, "error");
+      if (chat) renderMeta();
+    }
+  }
+
+  async function rename() {
+    if (!chat) return;
+    const input = h("input", { class: "input", type: "text", maxlength: "200", value: chat.title, "aria-label": "Chat title" });
+    const dialog = confirmDialog({ title: "Rename chat", body: input, confirmText: "Rename" });
+    input.focus();
+    input.select();
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") document.querySelector(".modal .btn-primary")?.click();
+    });
+    if (!(await dialog) || !input.value.trim() || input.value.trim() === chat.title) return;
+    await update({ title: input.value.trim() });
+  }
+
+  async function remove() {
+    if (!chat) return;
+    const confirmed = await confirmDialog({
+      title: "Delete this chat?",
+      body: h(
+        "p",
+        {},
+        chat.repoId
+          ? "The conversation is deleted. Changes the agent made in the repository stay as they are."
+          : "The conversation and the chat's own folder are deleted.",
+      ),
+      confirmText: "Delete chat",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      await del(url);
+      dropChat(chatId);
+      location.hash = "#/chat";
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+}
+
+function composerInput(placeholder) {
+  return h("textarea", { class: "input", rows: "3", placeholder, "aria-label": "Message" });
+}
+
+/** The runtime's diff of one file, with the header that makes the diff view name the file. */
+function withFileHeader(approval) {
+  if (approval.diff.startsWith("diff --git") || !approval.detail) return approval.diff;
+  return `diff --git a/${approval.detail} b/${approval.detail}\n${approval.diff}`;
+}
+
+/** Enter sends the message; Shift+Enter starts a new line. */
+function sendOnEnter(form) {
+  return (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    event.preventDefault();
+    form.requestSubmit();
+  };
+}
+
+/** The account's models, with the given one (or the first enabled) selected. */
+async function fillModels(select, preferred, submitButton) {
+  try {
+    const models = await loadModels();
+    const enabled = models.filter((model) => model.policy !== "disabled");
+    const selected = enabled.some((model) => model.id === preferred) ? preferred : enabled[0]?.id;
+    setContent(select, modelOptions(models, selected));
+    if (selected) select.value = selected;
+    if (submitButton && !enabled.length) submitButton.disabled = true;
+  } catch (error) {
+    toast(`Could not load models: ${error.message}`, "error");
+  }
+}

@@ -97,6 +97,17 @@ export function isAutoLoadedInstruction(file: string): boolean {
   return AUTO_LOADED_INSTRUCTIONS.test(file);
 }
 
+/** The skill folders in a working folder on disk (the ones holding at least one <name>/SKILL.md), in priority order. */
+export function skillRootsIn(folder: string): string[] {
+  return SKILL_ROOTS.map((root) => path.join(folder, root)).filter((dir) => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isDirectory() && fs.existsSync(path.join(dir, entry.name, "SKILL.md")));
+    } catch {
+      return false;
+    }
+  });
+}
+
 export interface HubSkills {
   dir: string | null;
   skills: ContextSkill[];
