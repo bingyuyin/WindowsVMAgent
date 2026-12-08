@@ -3759,6 +3759,19 @@ details > summary {
   text-decoration: none;
   border-color: var(--accent);
 }
+.chat-task-chats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.chat-task-chats .chat-task-chip {
+  max-width: 260px;
+}
+.chat-task-missing {
+  color: var(--warning);
+}
 /* ---- task picker (a searchable list of the hub's tasks) ---------------------------------- */
 .task-picker {
   position: relative;

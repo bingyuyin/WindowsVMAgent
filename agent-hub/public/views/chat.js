@@ -35,6 +35,8 @@ const savePref = (key, value) => {
 /** Live chat: the chats on the left; a new chat or a conversation on the right. */
 export function chatView(root, { params }) {
   const chatId = params?.[0] ?? null;
+  // A new chat about one of the hub's tasks (the task page's "Chat about this task"): #/chat?task=T-001.
+  const taskId = new URLSearchParams(params?.[1] ?? "").get("task")?.trim() || null;
   const list = h("nav", { class: "chat-list", "aria-label": "Chats" });
   const main = h("section", { class: "chat-main" });
   root.append(
@@ -49,7 +51,7 @@ export function chatView(root, { params }) {
     if (kind === "chats") renderList();
   });
   renderList();
-  const closeConversation = chatId ? openChat(main, chatId) : newChat(main);
+  const closeConversation = chatId ? openChat(main, chatId) : newChat(main, taskId);
   return () => {
     unsubscribe();
     closeConversation();
@@ -79,8 +81,15 @@ export function chatView(root, { params }) {
   }
 }
 
-/** A chat that has not started yet: workspace, access, task and model, then the first message. */
-function newChat(main) {
+/** Chats about the chosen task that a new chat offers to continue (the list on the left has them all). */
+const TASK_CHATS_SHOWN = 4;
+const NEW_CHAT_PLACEHOLDER = "Ask Copilot anything… (Enter to send, Shift+Enter for a new line)";
+
+/**
+ * A chat that has not started yet: workspace, access, task and model, then the first message. `taskId`: the task it
+ * is about, picked from the start (with its repository as the workspace).
+ */
+function newChat(main, taskId = null) {
   const modelSelect = h("select", { class: "input input-sm", "aria-label": "Model", title: "Model" });
   const repoSelect = h("select", { class: "input" });
   const accessSelect = h(
@@ -91,16 +100,12 @@ function newChat(main) {
   const repoHelp = h("small", { class: "muted" });
   const accessHelp = h("small", { class: "muted" });
   const taskHelp = h("small", { class: "muted" });
+  const taskChats = h("div", { class: "chat-task-chats", hidden: true });
   let chosenTask = null;
-  const picker = taskPicker({
-    onChange: (task) => {
-      chosenTask = task;
-      // The task's repository is the natural workspace: there the agent can also read the task's branch.
-      if (task && state.repos.some((repo) => repo.id === task.repoId)) repoSelect.value = task.repoId;
-      describe();
-    },
-  });
-  const text = composerInput("Ask Copilot anything… (Enter to send, Shift+Enter for a new line)");
+  // The task the chat was opened for when the hub does not have it (it was deleted, or the link is wrong).
+  let missingTask = null;
+  const picker = taskPicker({ onChange: chooseTask });
+  const text = composerInput(NEW_CHAT_PLACEHOLDER);
   const sendButton = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
   const form = h("form", { class: "chat-composer", onsubmit: start }, text, h("div", { class: "chat-toolbar" }, modelSelect, h("span", { class: "grow" }), sendButton));
   text.addEventListener("keydown", sendOnEnter(form));
@@ -131,6 +136,7 @@ function newChat(main) {
         h("span", { class: "field-label", id: "chat-task-label" }, "Task context (optional)"),
         picker.element,
         taskHelp,
+        taskChats,
       ),
     ),
     h(
@@ -166,14 +172,68 @@ function newChat(main) {
       ? `The agent answers from ${task.id}: its request, plan, results, review comments, documents, code changes and history.${
           task.branch && repo && repo.id === task.repoId ? ` In ${repo.name} it can also read the task's branch ${task.branch}.` : ""
         }`
-      : "Pick one of the hub's tasks to ask about it: the agent then answers from the task's request, plan, results, review comments, documents, code changes and history.";
+      : missingTask
+        ? `Task ${missingTask} is not in the hub (it may have been deleted). Pick another task, or chat without one.`
+        : "Pick one of the hub's tasks to ask about it: the agent then answers from the task's request, plan, results, review comments, documents, code changes and history.";
+    taskHelp.classList.toggle("chat-task-missing", !task && Boolean(missingTask));
+    text.placeholder = task ? `Ask about ${task.id}… (Enter to send, Shift+Enter for a new line)` : NEW_CHAT_PLACEHOLDER;
+    renderTaskChats();
   };
   repoSelect.addEventListener("change", describe);
   accessSelect.addEventListener("change", describe);
-  describe();
+  const opened = taskId ? state.tasks.get(taskId) : null;
+  if (opened) {
+    picker.set(opened);
+    chooseTask(opened);
+  } else {
+    missingTask = taskId;
+    describe();
+  }
+  const unsubscribe = subscribe((kind) => {
+    if (kind === "chats") renderTaskChats();
+  });
   fillModels(modelSelect, pref(PREFS.model) || state.settings?.authorModel, sendButton);
   text.focus();
-  return () => picker.close();
+  return () => {
+    unsubscribe();
+    picker.close();
+  };
+
+  function chooseTask(task) {
+    chosenTask = task;
+    missingTask = null;
+    // The task's repository is the natural workspace: there the agent can also read the task's branch.
+    if (task && state.repos.some((repo) => repo.id === task.repoId)) repoSelect.value = task.repoId;
+    describe();
+  }
+
+  /** The chats already about the chosen task: continuing one keeps what was said there. */
+  function renderTaskChats() {
+    const chats = chosenTask
+      ? state.chats.filter((chat) => chat.task?.id === chosenTask.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      : [];
+    taskChats.hidden = !chats.length;
+    setContent(
+      taskChats,
+      chats.length
+        ? [
+            h("span", { class: "muted small" }, `Or continue ${chats.length === 1 ? "your chat" : `one of your ${chats.length} chats`} about ${chosenTask.id}:`),
+            ...chats.slice(0, TASK_CHATS_SHOWN).map((chat) =>
+              h(
+                "a",
+                {
+                  class: "chip chip-outline chat-task-chip",
+                  href: `#/chat/${chat.id}`,
+                  title: `${chat.title}\n${chat.repoName ?? "No workspace"} · ${chat.model} · ${relTime(chat.updatedAt)}`,
+                },
+                chat.title,
+              ),
+            ),
+            chats.length > TASK_CHATS_SHOWN ? h("span", { class: "muted small" }, `and ${chats.length - TASK_CHATS_SHOWN} more in the list`) : null,
+          ]
+        : null,
+    );
+  }
 
   async function start(event) {
     event.preventDefault();

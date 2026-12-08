@@ -24,7 +24,8 @@ const ROUTES = [
   { pattern: /^#\/tasks\/new$/, view: newTaskView, nav: "tasks" },
   { pattern: /^#\/tasks\/([\w-]+)$/, view: taskDetailView, nav: "tasks" },
   { pattern: /^#\/tasks$/, view: tasksView, nav: "tasks" },
-  { pattern: /^#\/chat(?:\/([\w-]+))?$/, view: chatView, nav: "chat", wide: true },
+  // A chat, or a new one; `#/chat?task=T-001` starts it about that task.
+  { pattern: /^#\/chat(?:\/([\w-]+))?(?:\?([^#]*))?$/, view: chatView, nav: "chat", wide: true },
   { pattern: /^#\/todos$/, view: todosView, nav: "todos" },
   { pattern: /^#\/agents$/, view: agentsView, nav: "agents", wide: true },
   { pattern: /^#\/repos$/, view: reposView, nav: "repos" },

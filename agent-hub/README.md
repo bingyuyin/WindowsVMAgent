@@ -186,6 +186,9 @@ The **📝 Original request** link under the task's title (and the **Request** t
 asked for changes) shows what you asked for: the original description in full, then every change request
 in order, with its state, who handled it and their answer.
 
+To ask about the task - why it failed, what the reviewers said, what changed - use **💬 Chat about this
+task** next to its actions: it opens a [live chat](#live-chat) whose agent answers from the task.
+
 Each agent keeps one Copilot session per stage, so it remembers earlier rounds; a comment resolver or test
 fixer that starts fresh gets the request, the previous summary and the diff so far. If an agent ends a turn
 without calling its submit tool, the hub nudges it, and after two attempts derives the result from its
@@ -239,6 +242,8 @@ to think something through.
 - **Task context**: to ask about a task - why it failed, what the reviewers said, what changed - pick it
   from the searchable list (by name, ID, repository, branch, type or pull request `#12`) when you start
   the chat, or later with the **Task** button next to the model. The agent then answers from that task.
+  - **💬 Chat about this task** on a task's page opens a new chat with that task already picked.
+  - A new chat with a task lists the chats you already have about it, so you can continue one instead.
   - With a message, the agent gets the task's overview whenever it is new to the agent or has changed:
     the request and change requests, the manager's plan, where each stage stands, the outcome (for code
     reviews, the final review's comments) and the documents the task wrote.

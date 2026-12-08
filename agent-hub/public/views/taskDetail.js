@@ -512,7 +512,6 @@ export function taskDetailView(root, { params }) {
         ),
       );
     }
-    if (ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-danger-outline", onclick: cancelTask }, "Cancel"));
     if (["failed", "cancelled", "interrupted"].includes(task.status)) actions.push(h("button", { class: "btn btn-primary", onclick: () => retryTask(false) }, "Retry"));
     if (!review && task.status === "completed" && task.result && !task.result.approved) {
       actions.push(h("button", { class: "btn btn-primary", title: continueTitle(task), onclick: () => retryTask(true) }, continueLabel(task)));
@@ -532,6 +531,18 @@ export function taskDetailView(root, { params }) {
         ),
       );
     }
+    actions.push(
+      h(
+        "a",
+        {
+          class: "btn",
+          href: `#/chat?task=${encodeURIComponent(task.id)}`,
+          title: "Ask a Copilot agent about this task in a live chat: it answers from the task's request, plan, results, review comments, documents, code changes and history",
+        },
+        "💬 Chat about this task",
+      ),
+    );
+    if (ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-danger-outline", onclick: cancelTask }, "Cancel"));
     if (!ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-ghost-danger", onclick: deleteTask }, "Delete"));
     const changes = task.changeRequests?.length ?? 0;
     const queuedNote = task.queuedRequest ? " · 1 queued" : "";
