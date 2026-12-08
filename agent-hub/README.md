@@ -32,7 +32,8 @@ running tests, fixing failures), its latest message, streaming output and tool c
 the result. The **To-do** page keeps the work you note down for the agents until it is ready; **Send to
 manager** hands a to-do (or several) to the manager agent, which plans and runs each as an Auto task. The
 **Chat** page is a [live conversation](#live-chat) with a Copilot agent on the model you pick, in one of
-your repositories or in a folder of its own; the agent asks you before it changes anything. The
+your repositories or in a folder of its own, optionally about one of your tasks; the agent asks you
+before it changes anything. The
 **Agents** page shows the same work from the agents' side: a live hierarchy (or pipeline)
 of the manager, the tasks and their sub-agents, and the manager's conversation with them. Everything
 (settings, repositories, to-dos, chats, each task's last state and history) is saved on local disk and survives restarts.
@@ -216,7 +217,8 @@ the top bar shows how many to-dos are waiting.
 ## Live chat
 
 The **Chat** page is a live conversation with a Copilot agent, outside of tasks. Use it to ask about a
-repository's code, to have the agent explain, find or change something, or to think something through.
+repository's code or about one of your tasks, to have the agent explain, find or change something, or
+to think something through.
 
 - **New chat**: pick the **model** (any model your account has enabled), a **workspace** and the
   **access**, then send the first message. The page remembers your choices for the next chat.
@@ -233,6 +235,23 @@ repository's code, to have the agent explain, find or change something, or to th
       change for you to apply instead.
 
     A chat without a workspace may change its own folder freely.
+  - **Task context** (optional): pick one of the hub's tasks for the agent to answer from (see below).
+- **Task context**: to ask about a task - why it failed, what the reviewers said, what changed - pick it
+  from the searchable list (by name, ID, repository, branch, type or pull request `#12`) when you start
+  the chat, or later with the **Task** button next to the model. The agent then answers from that task.
+  - With a message, the agent gets the task's overview whenever it is new to the agent or has changed:
+    the request and change requests, the manager's plan, where each stage stands, the outcome (for code
+    reviews, the final review's comments) and the documents the task wrote.
+  - The details are in files the agent may read without asking. They are written to the chat's
+    `task` folder and kept up to date with each message:
+    - `task.md`: every round (what the authors did, the reviews and their comments, the test runs) and the agents;
+    - `review.md` for code reviews: the comments as you curated them, both reviewers' comments and their discussion;
+    - the documents the task wrote, the task's code changes (`changes.diff`);
+    - `history.md`: the task's timeline and the manager's messages.
+  - Picking a task for a new chat also picks its repository as the workspace. There, the agent can also
+    look at the task's branch with read-only git.
+  - Pick **No task** to stop. An agent that had the task is then told to answer without it, and is told
+    the same if the task is deleted. An answer in progress keeps the material it was given until it ends.
 - **Approvals** appear in the conversation as cards: the file and its diff, or the command, with what the
   agent says it is for.
   - Choose **Allow**, **Deny** (the agent is told not to try another way), or **Allow all edits** (or
@@ -250,9 +269,10 @@ repository's code, to have the agent explain, find or change something, or to th
     bar counts the chats that are waiting for your approval.
 - **While the agent answers**, its reply streams in as Markdown, and each tool call shows as it runs:
   files read, searches, commands. **Stop** ends the answer and denies pending approvals; what the agent
-  wrote so far stays.
-- **Model and access** can change at any time; the change applies from the next message, and the agent
-  is told about a new access.
+  wrote so far stays. A message stopped before it reached the agent (while its session opens or the task's
+  material is prepared) is not sent.
+- **Model, access and task context** can change at any time; the change applies from the next message,
+  and the agent is told about a new access or a removed task.
 - **Rename** or **Delete** a chat. Deleting it removes its Copilot session and its own folder (a folder
   still in use, for example by a terminal, goes at the next start); a repository's files are left as
   they are.
@@ -742,7 +762,7 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
   model, tools, permissions or MCP servers. The hub reads profiles and instruction files only inside the
   agent's worktree and ignores links that lead outside it.
 - **Live chats** work in the folder you pick, which is your own checkout.
-  - Reads in it are free.
+  - Reads in it are free, and so are reads of the material of the chat's task (in the chat's own folder).
   - Every file change and every command that can change something waits for your approval, unless you
     allowed all edits or commands for the chat. Pushes, discarded changes, rewritten history, recursive
     deletes, machine-wide installs and commands that use files outside the workspace are asked each time
@@ -798,8 +818,9 @@ data/
   tasks/<id>/events.jsonl    timeline (append-only)
   tasks/<id>/doc-rN.html     design/document snapshot for round N (.md for Markdown documents; doc-rN-K.* for further documents)
   backups/<time>-before-<branch>/ the to-do list, counters, manager log and task folders as they were before a data branch replaced them
-  chats/<id>/chat.json       a live chat: its model, workspace, access and conversation
+  chats/<id>/chat.json       a live chat: its model, workspace, access, task context and conversation
   chats/<id>/workspace/      the folder of a chat without a repository
+  chats/<id>/task/           the material of the chat's task (task.md, review.md, documents, changes.diff, history.md), written for each message
   worktrees/<id>/author/     author agents' worktree (or <id>/<role>/ with per-agent worktrees)
   worktrees/<id>/review/     reviewer (and planner) worktree, detached at the reviewed commit
   worktrees/<id>/review-peer/ code review tasks: the peer reviewer's worktree
@@ -880,7 +901,7 @@ test output. Use a private repository.
 | `GET /api/tasks/:id/review/publish` · `POST /api/tasks/:id/review/publish` | Code review: whether and where it can be published (and pending changes) / publish it or its updates |
 | `GET /api/tasks/:id/review/markdown` | Code review as Markdown |
 | `GET /api/agents/overview?taskId=&limit=` | Manager state and its recent messages with sub-agents |
-| `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask` or `read-only`, `text`: the first message); change its `title`, `model`, `access` or `allowed` (`{ edits, commands }`); delete it |
+| `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask` or `read-only`, optional `taskId`: the task to answer from, `text`: the first message); change its `title`, `model`, `access`, `allowed` (`{ edits, commands }`) or `taskId` (`null` for none); delete it |
 | `POST /api/chats/:id/messages` · `POST /api/chats/:id/stop` | Send a message (`text`; `409` while the agent answers) / stop the answer |
 | `POST /api/chats/:id/approvals/:itemId` | Answer the agent's request (`decision`: `allow`, `allow-all` or `deny`) |
 | `GET /api/chats/:id/stream` | Server-Sent Events of a chat: the chat with the text streamed so far, then its changes and the answer as it streams |
@@ -910,7 +931,8 @@ src/
   review/                 code review: targets (pull requests, branches), the reviewers' discussion rules, publishing (diff anchoring, GitHub CLI)
   http/                   dependency-free router, SSE, API routes, sandboxed document viewer
   build.ts                the hub's version, git commit and UI fingerprint (outdated pages are detected)
-  chat.ts                 live chats: sessions (resumed after restarts), streaming, approvals
+  chat.ts                 live chats: sessions (resumed after restarts), streaming, approvals, task context
+  taskContext.ts          a task as a chat's context: its overview and the material the agent reads
   context.ts              repository context discovery and hub skills
   docs.ts                 HTML document templates, validation and viewer preparation
   git.ts                  task/agent workspaces: branches, worktrees, fast-forward, diffs

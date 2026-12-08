@@ -3745,6 +3745,115 @@ details > summary {
 .chat-toolbar .input-sm {
   max-width: 260px;
 }
+.chat-setup-task {
+  grid-column: 1 / -1;
+}
+.chat-task-chip {
+  display: inline-block;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 20px;
+}
+.chat-task-chip:hover {
+  text-decoration: none;
+  border-color: var(--accent);
+}
+/* ---- task picker (a searchable list of the hub's tasks) ---------------------------------- */
+.task-picker {
+  position: relative;
+  min-width: 0;
+}
+.task-picker-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.task-picker-compact .task-picker-button {
+  max-width: 220px;
+}
+.task-picker-label {
+  flex: 1;
+  min-width: 0;
+}
+.task-picker-none .task-picker-label {
+  color: var(--text-muted);
+}
+.task-picker-caret {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.task-picker-pop {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 4px);
+  left: 0;
+  width: min(580px, 92vw);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+}
+.task-picker-pop[hidden] {
+  display: none;
+}
+.task-picker-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+.task-picker-pop .input {
+  width: 100%;
+  max-width: none;
+}
+.task-picker-list {
+  max-height: 320px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.task-picker-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.task-picker-option.active {
+  background: var(--bg-elev-2);
+}
+.task-picker-option[aria-selected="true"] {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.task-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.task-picker-id {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.task-picker-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+.task-picker-foot {
+  padding: 0 4px;
+}
 @media (max-width: 900px) {
   .chat-layout {
     grid-template-columns: 1fr;

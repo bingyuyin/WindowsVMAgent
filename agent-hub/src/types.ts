@@ -840,6 +840,20 @@ export interface ChatUsage {
   premiumRequests: number;
 }
 
+/** A hub task a chat answers from. */
+export interface ChatTaskRef {
+  id: string;
+  title: string;
+}
+
+/** The task overview a chat's agent was given in its session: the agent hears when the task changes or goes. */
+export interface ChatTaskDelivery {
+  sessionId: string;
+  taskId: string;
+  title: string;
+  overviewHash: string;
+}
+
 /** A live chat with a Copilot agent, optionally in a registered repository's folder. */
 export interface Chat {
   id: string;
@@ -851,6 +865,13 @@ export interface Chat {
   repoName?: string;
   /** The agent's working directory: the repository's checkout, or the chat's own empty folder. */
   workspace: string;
+  /**
+   * One of the hub's tasks the user picked as the chat's context: the agent answers from its request, plan, results,
+   * review, documents, changes and history (written to the chat's `task` folder for each message).
+   */
+  task?: ChatTaskRef;
+  /** What the agent was given of a task (kept with the chat, as its session is resumed after a restart). */
+  taskDelivered?: ChatTaskDelivery;
   access: ChatAccess;
   /** What the user allowed for the rest of the chat without being asked each time. */
   allowed: { edits: boolean; commands: boolean };
@@ -866,7 +887,7 @@ export interface Chat {
 }
 
 /** A chat without its conversation, for the list. */
-export type ChatSummary = Omit<Chat, "items"> & { messages: number; lastMessage?: string; pendingApprovals: number };
+export type ChatSummary = Omit<Chat, "items" | "taskDelivered"> & { messages: number; lastMessage?: string; pendingApprovals: number };
 
 export interface Task {
   id: string;

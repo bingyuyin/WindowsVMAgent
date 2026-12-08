@@ -18,7 +18,20 @@ import type { TodoService } from "../src/todos.ts";
 import type { ChatSummary } from "../src/types.ts";
 import { HttpError, nowIso } from "../src/util.ts";
 import type { TaskRunner } from "../src/workflow/runner.ts";
-import { waitFor } from "./helpers.ts";
+import {
+  createHarness,
+  designPathFrom,
+  featureBranch,
+  steps,
+  submitFinal,
+  submitFindings,
+  submitPositions,
+  submitReview,
+  submitSignoff,
+  submitWork,
+  waitFor,
+  writeFile,
+} from "./helpers.ts";
 
 const APPROVE: ChatDecision = { kind: "approve-once" };
 const HUB_SKILLS = loadHubSkills(path.join(import.meta.dirname, "..", "skills"));
@@ -137,6 +150,16 @@ function setup(timeouts: { stopGraceMs?: number; runtimeCallMs?: number } = {}) 
 
 /** The approvals waiting for the user in a chat. */
 const pending = (chats: ChatService, id: string) => chats.get(id).items.filter((item) => item.approval?.status === "pending");
+
+/** Chats over the data of a harness that ran tasks. */
+function chatsOver(store: Store, bus: Bus) {
+  const backend = new ScriptedChatBackend();
+  const chats = new ChatService({ store, bus, backend, isSignedIn: () => true, models: async () => [{ id: "gpt-test", policy: "enabled" }] });
+  chats.load();
+  return { chats, backend };
+}
+
+const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 describe("live chat", () => {
   test("a chat works in the chosen repository's folder, or in an empty folder of its own; models and repositories are checked", async () => {
@@ -558,6 +581,313 @@ describe("live chat", () => {
     }
   });
 
+  test("a chat answers from one of the hub's tasks: the agent gets its overview and reads its material, which follows the task", async () => {
+    const h = createHarness({
+      designer: [steps((spec, prompt) => writeFile(designPathFrom(prompt), "# Greeter design\n\nGreet people by name.\n")(spec, prompt), submitWork("Designed the greeter"))],
+      "design-reviewer": [submitReview("approve")],
+      coder: [steps(writeFile("hello.js", "export const hello = () => 'hi';\n"), submitWork("Added hello()"))],
+      "code-reviewer": [submitReview("request_changes", [{ severity: "major", file: "hello.js", line: 1, body: "Greet the user by name" }]), submitReview("approve")],
+      resolver: [steps(writeFile("hello.js", "export const hello = (name) => `hi ${name}`;\n"), submitWork("Greets by name", [{ comment_id: "C1", status: "addressed", note: "hello() takes a name" }]))],
+      "lead-reviewer": [
+        submitFindings([{ severity: "major", file: "greet.js", line: 2, body: "Concatenation turns undefined into 'Hello undefined'." }]),
+        submitPositions({ responses: [{ comment_id: "P1", position: "agree", note: "Same issue" }] }),
+        submitFinal([{ sources: ["L1", "P1"], severity: "major", file: "greet.js", line: 2, body: "Handle a missing name." }]),
+      ],
+      "peer-reviewer": [
+        submitFindings([{ severity: "major", file: "greet.js", line: 2, body: "greet(undefined) returns 'Hello undefined'." }]),
+        submitPositions({ responses: [{ comment_id: "L1", position: "agree", note: "Yes" }] }),
+        submitSignoff(true),
+      ],
+    });
+    try {
+      const coded = h.store.getTask((await h.runner.submit({ description: "Add a greeter that greets people by name", kind: "design-coding", repoId: "sample" })).id)!;
+      await h.runner.idle();
+      assert.equal(coded.status, "completed", String(coded.error));
+      featureBranch(h, "feature/greet", { "greet.js": "export function greet(name) {\n  return 'Hello ' + name;\n}\n" });
+      const reviewed = h.store.getTask((await h.runner.submit({ description: "", kind: "review", repoId: "sample", reviewTarget: "feature/greet" })).id)!;
+      await h.runner.idle();
+      assert.equal(reviewed.status, "completed", String(reviewed.error));
+
+      const { chats, backend } = chatsOver(h.store, h.bus);
+      await assert.rejects(chats.create({ model: "gpt-test", taskId: "T-404" }), httpError(400, /^Task T-404 not found$/));
+      await assert.rejects(chats.create({ model: "gpt-test", taskId: 7 }), httpError(400, /^'taskId' must be a string$/));
+      const chat = await chats.create({ model: "gpt-test", repoId: "sample", taskId: coded.id, text: "What did the reviewer ask for?" });
+      assert.deepEqual(chat.task, { id: coded.id, title: coded.title });
+      await waitFor(() => backend.prompts.length === 1);
+
+      // The overview comes with the message; the folder holds the task's material, and the agent may read it.
+      const folder = path.join(h.store.chatDir(chat.id), "task");
+      const read = (file: string) => fs.readFileSync(path.join(folder, file), "utf8");
+      const base = coded.baseSha!.slice(0, 10);
+      const design = coded.stages[0]!.docPath!;
+      const first = backend.prompts[0]!;
+      assert.ok(
+        first.startsWith(
+          `[Task context from Agent Hub: The user picked task ${coded.id} of the hub as the context of this chat: answer their questions based on this task. The overview below replaces any earlier task context. The task's full material is in ${folder}, which you can read without approval:\n- task.md: the request in full`,
+        ),
+        first,
+      );
+      assert.match(first, new RegExp(`\\n- documents/${literally(design)}: \`${literally(design)}\` as the Design stage last wrote it \\(round 1\\)\\n`));
+      assert.match(first, new RegExp(`\\n- changes\\.diff: the task's code changes: git diff ${base}\\.\\.${literally(coded.branch!)}\\n- history\\.md: `));
+      assert.match(first, new RegExp(`\\nThe task's repository is your working directory: the task's work is on \`${literally(coded.branch!)}\` \\(base commit ${base}\\)\\.`));
+      assert.match(first, new RegExp(`\\n<task-overview>\\n# Task ${coded.id}: ${literally(coded.title)}\\n\\n- Type: Design → Coding; status: completed: approved by the reviewer\\n`));
+      assert.match(first, /\n## Request\n\nAdd a greeter that greets people by name\n/);
+      assert.match(first, /\n## Stages\n\n- Design stage: approved in round 1; deliverable `[^`]+`\.\n- Coding stage: approved in round 2\.\n/);
+      assert.ok(first.endsWith("</task-overview>\n\nWhat did the reviewer ask for?"), first);
+      assert.match(read("task.md"), /\n  - \[C1\] \(major\) `hello\.js:1`: Greet the user by name\n    - addressed: hello\(\) takes a name\n/);
+      assert.match(read("task.md"), /\n\*\*Comment resolver\*\*: Greets by name\n/);
+      assert.equal(read(`documents/${design}`), "# Greeter design\n\nGreet people by name.\n");
+      assert.match(read("changes.diff"), /\+export const hello = \(name\) => `hi \$\{name\}`;/);
+      assert.match(read("history.md"), new RegExp(`^# History of task ${coded.id}\\n`));
+      assert.equal(fs.existsSync(path.join(folder, "review.md")), false, "not a code review");
+      const ask = (request: ChatPermissionRequest) => backend.agent.onPermission(request);
+      const history = path.join(folder, "history.md");
+      const reads = [
+        ask({ kind: "read", path: path.join(folder, "task.md") }),
+        ask({ kind: "shell", fullCommandText: `Get-Content "${history}"`, commands: [{ identifier: "Get-Content", readOnly: true }], possiblePaths: [history] }),
+      ];
+      assert.deepEqual(pending(chats, chat.id), [], "reading the task's material needs no approval");
+      assert.deepEqual(await Promise.all(reads), [APPROVE, APPROVE]);
+      assert.match(((await ask({ kind: "write", fileName: path.join(folder, "task.md") })) as { feedback: string }).feedback, /^Writes are limited to the chat's workspace/);
+      assert.deepEqual(pending(chats, chat.id), [], "nothing waited for the user");
+      backend.agent.onEvent({ type: "idle" });
+
+      // The agent has the overview: it comes again only when it changed. The material follows the task all along.
+      await chats.send(chat.id, "And what does hello() return?");
+      await waitFor(() => backend.prompts.length === 2);
+      assert.equal(backend.prompts[1], "And what does hello() return?");
+      backend.agent.onEvent({ type: "idle" });
+      h.store.appendEvent(coded, { type: "info", text: "The user looked at the result" });
+      await chats.send(chat.id, "Anything new?");
+      await waitFor(() => backend.prompts.length === 3);
+      assert.equal(backend.prompts[2], "Anything new?", "only the timeline changed");
+      assert.match(read("history.md"), /Hub \[info\]: The user looked at the result\n/);
+      backend.agent.onEvent({ type: "idle" });
+      coded.pullRequest = { url: "https://github.com/acme/sample/pull/7", number: 7, base: "main", createdAt: nowIso() };
+      coded.updatedAt = new Date(Date.parse(coded.updatedAt) + 1000).toISOString();
+      await chats.send(chat.id, "Is there a pull request?");
+      await waitFor(() => backend.prompts.length === 4);
+      assert.match(backend.prompts[3]!, /^\[Task context from Agent Hub: /);
+      assert.match(backend.prompts[3]!, /\n- Pull request: https:\/\/github\.com\/acme\/sample\/pull\/7\n/);
+      assert.ok(backend.prompts[3]!.endsWith("</task-overview>\n\nIs there a pull request?"));
+      backend.agent.onEvent({ type: "idle" });
+
+      // Another task: a code review. The earlier task's material goes.
+      await chats.update(chat.id, { taskId: reviewed.id });
+      assert.equal(chats.get(chat.id).items.at(-1)!.text, `The agent answers from task ${reviewed.id} · ${reviewed.title} from your next message.`);
+      await chats.send(chat.id, "Summarize the review");
+      await waitFor(() => backend.prompts.length === 5);
+      const review = backend.prompts[4]!;
+      assert.match(review, new RegExp(`^\\[Task context from Agent Hub: The user picked task ${reviewed.id} of the hub`));
+      assert.match(review, /\n- review\.md: the code review: /);
+      assert.match(review, /\n## Code review\n\n- Reviewed: `feature\/greet` \([0-9a-f]{10}\) into `main`; 1 file changed, 3 insertions\(\+\)\n/);
+      assert.match(review, /\n- Final review: request changes; the peer reviewer agreed; not published yet\n- Comments \(1 kept\):\n  - \[R1\] \(major\) `greet\.js:2`: Handle a missing name\.\n/);
+      assert.match(read("review.md"), /\n## Comments, as the user curated them\n\n- \[R1\] \(major\) `greet\.js:2`: kept \(from L1, P1\)\n  Handle a missing name\.\n/);
+      assert.match(read("review.md"), /\n### Round 2: positions on each other's comments\n/);
+      assert.match(read("changes.diff"), /\+export function greet\(name\)/);
+      assert.equal(fs.existsSync(path.join(folder, "documents")), false, "the earlier task's material is gone");
+      backend.agent.onEvent({ type: "idle" });
+
+      // Without a task, the agent is told to answer without it.
+      await chats.update(chat.id, { taskId: null });
+      assert.equal(chats.get(chat.id).task, undefined);
+      assert.equal(chats.get(chat.id).items.at(-1)!.text, `The agent no longer answers from task ${reviewed.id} · ${reviewed.title}.`);
+      assert.equal(fs.existsSync(folder), false);
+      await chats.send(chat.id, "Thanks");
+      await waitFor(() => backend.prompts.length === 6);
+      assert.equal(
+        backend.prompts[5],
+        `[Note from Agent Hub: The user removed task ${reviewed.id} ("${reviewed.title}") as this chat's context. From now on, answer without it unless they ask about it.]\n\nThanks`,
+      );
+      backend.agent.onEvent({ type: "idle" });
+
+      // A task deleted from the hub is gone from the chat at its next message; the agent that had it hears so.
+      await chats.update(chat.id, { taskId: coded.id });
+      await chats.send(chat.id, "Back to the greeter");
+      await waitFor(() => backend.prompts.length === 7);
+      assert.match(backend.prompts[6]!, new RegExp(`^\\[Task context from Agent Hub: The user picked task ${coded.id} of the hub`));
+      backend.agent.onEvent({ type: "idle" });
+      await h.runner.remove(coded.id);
+      await chats.send(chat.id, "Is it done?");
+      await waitFor(() => backend.prompts.length === 8);
+      assert.equal(
+        backend.prompts[7],
+        `[Note from Agent Hub: Task ${coded.id} ("${coded.title}"), the context of this chat, was deleted from the hub, and its material with it. Answer without it.]\n\nIs it done?`,
+      );
+      assert.equal(chats.get(chat.id).task, undefined);
+      assert.equal(fs.existsSync(folder), false);
+      assert.ok(chats.get(chat.id).items.some((item) => item.kind === "info" && item.text === `Task ${coded.id} is no longer in the hub, so the agent answers without it.`));
+      backend.agent.onEvent({ type: "idle" });
+      await chats.shutdown();
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("the task can change, and Stop works, while a message is on its way: the message goes with the chat's task, and an answer keeps its material", async () => {
+    const h = setup();
+    const addTask = (id: string, title: string) => {
+      const now = nowIso();
+      h.store.addTask({
+        id,
+        title,
+        description: `${title}, please`,
+        kind: "coding",
+        repoId: "sample",
+        repoName: "sample",
+        baseRef: "main",
+        authorModel: "gpt-test",
+        reviewerModel: "gpt-test",
+        maxRounds: 3,
+        status: "completed",
+        phase: "done",
+        currentRound: 1,
+        stages: [],
+        sessions: [],
+        usage: { inputTokens: 0, outputTokens: 0, premiumRequests: 0, modelCalls: 0 },
+        attempt: 1,
+        createdAt: now,
+        updatedAt: now,
+        lastSeq: 0,
+      });
+    };
+    // Holds the next preparation of task material (as a long timeline would) until `resume`.
+    const readEvents = h.store.readEvents;
+    let preparing = false;
+    let resume = (): void => undefined;
+    const holdPreparing = () => {
+      preparing = false;
+      const held = new Promise<void>((resolve) => (resume = resolve));
+      h.store.readEvents = async (...args) => {
+        preparing = true;
+        await held;
+        return readEvents.apply(h.store, args);
+      };
+    };
+    try {
+      addTask("T-001", "Add a greeter");
+      addTask("T-002", "Fix the parser");
+
+      // The user switched the task while the session opened: the message goes with the task the chat has then.
+      let release!: () => void;
+      h.backend.gate = new Promise<void>((resolve) => (release = resolve));
+      const chat = await h.chats.create({ repoId: "sample", taskId: "T-001", text: "What is this about?" });
+      await h.chats.update(chat.id, { taskId: "T-002" });
+      h.backend.gate = null;
+      release();
+      await waitFor(() => h.backend.prompts.length === 1);
+      assert.match(h.backend.prompts[0]!, /^\[Task context from Agent Hub: The user picked task T-002 of the hub/);
+      assert.doesNotMatch(h.backend.prompts[0]!, /T-001/);
+
+      // The answer in progress keeps the material it was given while the user changes the task, and may read it...
+      const folder = path.join(h.store.chatDir(chat.id), "task");
+      const material = path.join(folder, "task.md");
+      await h.chats.update(chat.id, { taskId: "T-001" });
+      await h.chats.update(chat.id, { taskId: null });
+      assert.match(fs.readFileSync(material, "utf8"), /^# Task T-002: Fix the parser\n/);
+      const read = h.backend.agent.onPermission({ kind: "read", path: material });
+      assert.deepEqual(pending(h.chats, chat.id), []);
+      assert.deepEqual(await read, APPROVE);
+      // ...until it ends. The agent hears that the task is no longer the chat's context.
+      h.backend.agent.onEvent({ type: "idle" });
+      assert.equal(fs.existsSync(folder), false);
+      await h.chats.send(chat.id, "Thanks");
+      await waitFor(() => h.backend.prompts.length === 2);
+      assert.equal(h.backend.prompts[1], `[Note from Agent Hub: The user removed task T-002 ("Fix the parser") as this chat's context. From now on, answer without it unless they ask about it.]\n\nThanks`);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // The user switches the task while its material is prepared: the message goes with the new one.
+      await h.chats.update(chat.id, { taskId: "T-001" });
+      holdPreparing();
+      await h.chats.send(chat.id, "Summarize it");
+      await waitFor(() => preparing);
+      await h.chats.update(chat.id, { taskId: "T-002" });
+      resume();
+      await waitFor(() => h.backend.prompts.length === 3);
+      assert.match(h.backend.prompts[2]!, /^\[Task context from Agent Hub: The user picked task T-002 of the hub/);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // Stop while the material is prepared ends the answer at once, and the message is not sent.
+      await h.chats.update(chat.id, { taskId: "T-001" });
+      holdPreparing();
+      await h.chats.send(chat.id, "And the greeter?");
+      await waitFor(() => preparing);
+      assert.equal((await h.chats.stop(chat.id)).status, "idle");
+      assert.equal(h.chats.get(chat.id).items.at(-1)!.text, "Stopped.");
+      assert.equal(h.backend.aborts, 0, "nothing to abort");
+      resume();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(h.backend.prompts.length, 3, "the message was not sent");
+      h.store.readEvents = readEvents;
+      await h.chats.send(chat.id, "And the greeter?");
+      await waitFor(() => h.backend.prompts.length === 4);
+      assert.match(h.backend.prompts[3]!, /^\[Task context from Agent Hub: The user picked task T-001 of the hub/);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // Taking the task away and picking it again before the next message: the agent still has it, and is told nothing.
+      await h.chats.update(chat.id, { taskId: null });
+      await h.chats.update(chat.id, { taskId: "T-001" });
+      await h.chats.send(chat.id, "Go on");
+      await waitFor(() => h.backend.prompts.length === 5);
+      assert.equal(h.backend.prompts[4], "Go on");
+      assert.ok(fs.existsSync(material), "its material is back");
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // A session that replaced a lost one gets the overview again.
+      h.backend.failSends = 1;
+      h.backend.failResume = true;
+      await h.chats.send(chat.id, "Still there?");
+      await waitFor(() => h.backend.prompts.length === 6);
+      h.backend.failResume = false;
+      assert.match(h.backend.prompts[5]!, /^\[Task context from Agent Hub: The user picked task T-001 of the hub[^]*\nStill there\?$/);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // A task picked, then deleted from the hub before the agent had it: the agent only hears that its task went.
+      addTask("T-003", "Drop the old API");
+      await h.chats.update(chat.id, { taskId: "T-003" });
+      h.store.removeTask("T-003");
+      await h.chats.send(chat.id, "And now?");
+      await waitFor(() => h.backend.prompts.length === 7);
+      assert.equal(h.backend.prompts[6], `[Note from Agent Hub: The user removed task T-001 ("Add a greeter") as this chat's context. From now on, answer without it unless they ask about it.]\n\nAnd now?`);
+      assert.ok(h.chats.get(chat.id).items.some((item) => item.text === "Task T-003 is no longer in the hub, so the agent answers without it."));
+      assert.equal(fs.existsSync(folder), false);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // Material left behind (the hub stopped while the user took the task away mid-answer) goes before the next message.
+      fs.mkdirSync(folder);
+      fs.writeFileSync(material, "# Task T-002: Fix the parser\n");
+      await h.chats.send(chat.id, "Bye");
+      await waitFor(() => h.backend.prompts.length === 8);
+      assert.equal(fs.existsSync(folder), false);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // The resumed session after a restart still has its task: the overview does not come again, and the agent hears
+      // when the task goes. What it was given stays out of the chat list.
+      await h.chats.update(chat.id, { taskId: "T-002" });
+      await h.chats.send(chat.id, "Back to the parser");
+      await waitFor(() => h.backend.prompts.length === 9);
+      assert.match(h.backend.prompts[8]!, /^\[Task context from Agent Hub: The user picked task T-002 of the hub/);
+      h.backend.agent.onEvent({ type: "idle" });
+      assert.equal("taskDelivered" in h.chats.list()[0]!, false);
+      await h.chats.shutdown();
+      const after = h.restart();
+      await after.send(chat.id, "Where were we?");
+      await waitFor(() => h.backend.prompts.length === 10);
+      assert.deepEqual([h.backend.agent.resume, h.backend.prompts[9]], [true, "Where were we?"]);
+      h.backend.agent.onEvent({ type: "idle" });
+      await after.update(chat.id, { taskId: null });
+      await after.send(chat.id, "Something else");
+      await waitFor(() => h.backend.prompts.length === 11);
+      assert.equal(h.backend.prompts[10], `[Note from Agent Hub: The user removed task T-002 ("Fix the parser") as this chat's context. From now on, answer without it unless they ask about it.]\n\nSomething else`);
+      h.backend.agent.onEvent({ type: "idle" });
+      await after.shutdown();
+    } finally {
+      resume();
+      h.store.readEvents = readEvents;
+      h.cleanup();
+    }
+  });
+
   test("deleting a chat deletes its session and its own folder, never the repository", async () => {
     const h = setup();
     try {
@@ -894,6 +1224,8 @@ describe("live chat", () => {
 
       const renamed = await call("PATCH", `/api/chats/${id}`, { title: "Greetings", access: "read-only" });
       assert.deepEqual([renamed.json.title, renamed.json.access, "items" in renamed.json], ["Greetings", "read-only", false]);
+      assert.deepEqual(await call("PATCH", `/api/chats/${id}`, { taskId: "T-404" }), { status: 400, json: { error: "Task T-404 not found" } });
+      assert.deepEqual(await call("POST", "/api/chats", { taskId: 7 }), { status: 400, json: { error: "'taskId' must be a string" } });
       assert.equal((await call("POST", `/api/chats/${id}/stop`)).status, 200);
       assert.equal(h.backend.aborts, 1);
 

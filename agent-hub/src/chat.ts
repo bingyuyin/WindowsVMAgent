@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { evaluateChatPermission, type ChatPermissionRequest } from "./agents/policy.ts";
 import type { Bus } from "./bus.ts";
 import { skillRootsIn, type HubSkills } from "./context.ts";
+import { isInside } from "./git.ts";
 import type { Store } from "./store.ts";
-import { CHAT_ACCESS, type Chat, type ChatAccess, type ChatApproval, type ChatItem, type ChatSummary } from "./types.ts";
+import { buildTaskMaterial, materialVersion, type MaterialFile, type TaskMaterial } from "./taskContext.ts";
+import { CHAT_ACCESS, type Chat, type ChatAccess, type ChatApproval, type ChatItem, type ChatSummary, type ChatTaskDelivery, type ChatTaskRef } from "./types.ts";
 import { errorMessage, firstLine, HttpError, nowIso, randomId, truncate } from "./util.ts";
 
 /** What the Copilot runtime reports while a chat's agent answers, reduced to what the chat shows. */
@@ -78,6 +81,8 @@ export interface ChatInput {
   model?: unknown;
   repoId?: unknown;
   access?: unknown;
+  /** One of the hub's tasks for the agent to answer from. */
+  taskId?: unknown;
   text?: unknown;
 }
 
@@ -86,6 +91,8 @@ export interface ChatUpdate {
   model?: unknown;
   access?: unknown;
   allowed?: unknown;
+  /** The task the agent answers from; null (or "") for none. */
+  taskId?: unknown;
 }
 
 const NEW_CHAT_TITLE = "New chat";
@@ -100,6 +107,15 @@ const DENIED = "The user denied this. Do not try to do it another way: ask the u
 interface OpenSession {
   session: ChatSession;
   idleTimer: NodeJS.Timeout | null;
+}
+
+/** The material of a chat's task, as last written to the chat's `task` folder. */
+interface PreparedTask {
+  /** The task's version it was built from (see {@link materialVersion}). */
+  version: string;
+  material: TaskMaterial;
+  /** Identifies the overview: the agent gets the overview again when it changes. */
+  overviewHash: string;
 }
 
 /**
@@ -125,6 +141,10 @@ export class ChatService {
   private readonly notes = new Map<string, string[]>();
   /** Turn counter per chat, so that a late timer never ends a newer turn. */
   private readonly turns = new Map<string, number>();
+  /** Each chat's task material as written to its folder. */
+  private readonly prepared = new Map<string, PreparedTask>();
+  /** The turn whose message went to the runtime, per chat: until then, Stop has nothing to abort. */
+  private readonly sent = new Map<string, number>();
 
   constructor(options: ChatServiceOptions) {
     this.options = options;
@@ -187,6 +207,7 @@ export class ChatService {
     if (repoId && !repo) throw new HttpError(400, `Repository '${repoId}' is not registered`);
     if (repo && !isDirectory(repo.path)) throw new HttpError(400, `The folder of ${repo.name} (${repo.path}) does not exist`);
     const text = input.text === undefined || input.text === null ? "" : messageText(input.text, true);
+    const task = input.taskId === undefined || input.taskId === null || input.taskId === "" ? undefined : this.taskRef(input.taskId);
     const model = await this.checkModel(input.model === undefined || input.model === null || input.model === "" ? this.options.store.settings.authorModel : input.model);
 
     const id = `c-${randomId(12)}`;
@@ -199,6 +220,7 @@ export class ChatService {
       model,
       ...(repo ? { repoId: repo.id, repoName: repo.name } : {}),
       workspace,
+      ...(task ? { task } : {}),
       access,
       allowed: { edits: false, commands: false },
       sessionId: `hub-chat-${id}`,
@@ -215,13 +237,17 @@ export class ChatService {
     return chat;
   }
 
-  /** Renames the chat, switches its model (from the next message), changes its access or what the user allowed. */
+  /**
+   * Renames the chat, switches its model (from the next message), changes its access or what the user allowed, or
+   * the task it answers from.
+   */
   async update(id: string, input: ChatUpdate): Promise<ChatSummary> {
     const chat = this.get(id);
     const title = input.title === undefined ? undefined : textField(input.title, "title", MAX_TITLE);
     if (title === "") throw new HttpError(400, "The title cannot be empty");
     const access = input.access === undefined ? undefined : parseAccess(input.access);
     const allowed = input.allowed === undefined ? undefined : parseAllowed(input.allowed);
+    const task = input.taskId === undefined ? undefined : input.taskId === null || input.taskId === "" ? null : this.taskRef(input.taskId);
     const model = input.model === undefined ? undefined : await this.checkModel(input.model);
     if (model && model !== chat.model) {
       // Set before anything is awaited: a session that is still opening switches once it is open (see openSession).
@@ -245,6 +271,19 @@ export class ChatService {
       if (chat.items.some((item) => item.kind === "user")) this.note(id, `The user changed this chat's access. ${accessRules(chat)}`);
     }
     if (allowed) chat.allowed = { ...chat.allowed, ...allowed };
+    if (task !== undefined && task?.id !== chat.task?.id) {
+      const previous = chat.task;
+      // The answer in progress may still read the material it was given: then the material goes when it ends.
+      if (chat.status === "running") this.prepared.delete(chat.id);
+      else this.deleteTaskMaterial(chat.id);
+      if (task) {
+        chat.task = task;
+        this.addItem(chat, { kind: "info", text: `The agent answers from task ${task.id} · ${task.title} from your next message.` });
+      } else if (previous) {
+        delete chat.task;
+        this.addItem(chat, { kind: "info", text: `The agent no longer answers from task ${previous.id} · ${previous.title}.` });
+      }
+    }
     this.touch(chat);
     this.publishMeta(chat);
     return summarize(chat);
@@ -275,12 +314,19 @@ export class ChatService {
     if (chat.status !== "running") return summarize(chat);
     const turn = this.turns.get(id);
     const open = this.sessions.get(id);
+    // Before the message went to the runtime (its session opens, or the task's material is prepared) there is nothing
+    // to abort: the turn ends now, and the message is not sent.
+    if (!open || this.sent.get(id) !== turn) {
+      this.finishTurn(chat, { aborted: true });
+      return summarize(chat);
+    }
+    const grace = this.options.stopGraceMs ?? STOP_GRACE_MS;
     // The runtime ends an aborted turn with "idle"; end it here when that does not come (or the runtime does not answer).
     const timer = setTimeout(() => {
       if (chat.status === "running" && this.turns.get(id) === turn && this.chats.get(id) === chat) this.finishTurn(chat, { aborted: true });
-    }, open ? (this.options.stopGraceMs ?? STOP_GRACE_MS) : 0);
+    }, grace);
     timer.unref?.();
-    const aborting = open ? withTimeout(open.session.abort(), this.options.stopGraceMs ?? STOP_GRACE_MS) : Promise.resolve();
+    const aborting = withTimeout(open.session.abort(), grace);
     this.cancelApprovals(chat, "The user stopped the answer.");
     await aborting;
     return summarize(chat);
@@ -323,6 +369,8 @@ export class ChatService {
     this.recap.delete(id);
     this.notes.delete(id);
     this.turns.delete(id);
+    this.prepared.delete(id);
+    this.sent.delete(id);
     // A runtime that does not answer must not keep the chat alive.
     if (open) {
       if (chat.status === "running") await withTimeout(open.session.abort(), this.runtimeCallMs);
@@ -379,32 +427,115 @@ export class ChatService {
   // ---- Turns -----------------------------------------------------------------------------------
 
   private async runTurn(chat: Chat, text: string, turn: number): Promise<void> {
+    // A newer message, Stop or deleting the chat ends this turn.
+    const current = (): boolean => this.chats.get(chat.id) === chat && this.turns.get(chat.id) === turn && chat.status === "running";
     try {
       for (let attempt = 1; ; attempt++) {
         const session = await this.session(chat);
-        if (this.turns.get(chat.id) !== turn || chat.status !== "running") return;
-        const notes = this.notes.get(chat.id) ?? [];
+        if (!current()) return;
+        // The material of the task the chat has when the message goes: the user may switch it while this runs.
+        let task: PreparedTask | null;
+        let taskId: string | undefined;
+        do {
+          taskId = chat.task?.id;
+          task = await this.prepareTask(chat);
+          if (!current()) return;
+        } while (chat.task?.id !== taskId);
+        const sessionId = chat.sessionId;
+        const given = chat.taskDelivered;
+        const known = given?.sessionId === sessionId ? given : undefined;
+        // The task's overview comes with the first message of each session, and again whenever it changed. An agent that
+        // was given a task the chat no longer has (the user took it away, or the hub deleted it) hears so once.
+        const changed = task && (known?.taskId !== task.material.taskId || known.overviewHash !== task.overviewHash);
+        const context = task && changed ? taskContextBlock(chat, task.material, this.taskFolder(chat.id)) : null;
+        const dropped = !task && known && known.taskId !== chat.task?.id ? droppedTaskNote(known, !this.options.store.getTask(known.taskId)) : null;
+        const notes = [...(this.notes.get(chat.id) ?? []), ...(dropped ? [dropped] : [])];
         const prompt = [
           ...notes.map((note) => `[Note from Agent Hub: ${note}]`),
-          ...(notes.length ? [""] : []),
+          ...(context ? [context] : []),
+          ...(notes.length || context ? [""] : []),
           this.recap.has(chat.id) ? withRecap(chat, text) : text,
         ].join("\n");
+        this.sent.set(chat.id, turn);
         try {
           await session.send(prompt);
-          this.notes.delete(chat.id);
-          this.recap.delete(chat.id);
-          return;
         } catch (error) {
+          this.sent.delete(chat.id);
           // The runtime lost the session (it restarted): open it again once.
           this.forget(chat.id);
           if (attempt >= 2) throw error;
+          continue;
         }
+        this.notes.delete(chat.id);
+        this.recap.delete(chat.id);
+        if (task && context) chat.taskDelivered = { sessionId, taskId: task.material.taskId, title: task.material.title, overviewHash: task.overviewHash };
+        else if (dropped) delete chat.taskDelivered;
+        if (context || dropped) this.scheduleSave(chat);
+        return;
       }
     } catch (error) {
-      if (this.chats.get(chat.id) === chat && this.turns.get(chat.id) === turn && chat.status === "running") {
-        this.finishTurn(chat, { error: `Could not send the message: ${errorMessage(error)}` });
-      }
+      if (current()) this.finishTurn(chat, { error: `Could not send the message: ${errorMessage(error)}` });
     }
+  }
+
+  // ---- Task context ----------------------------------------------------------------------------
+
+  /**
+   * The material of the chat's task, written to the chat's `task` folder for the agent to read (again when the task
+   * changed since). Null without a task, or when the material cannot be prepared (the agent answers without it).
+   */
+  private async prepareTask(chat: Chat): Promise<PreparedTask | null> {
+    const ref = chat.task;
+    const task = ref && this.options.store.getTask(ref.id);
+    if (ref && !task) {
+      delete chat.task;
+      this.addItem(chat, { kind: "info", text: `Task ${ref.id} is no longer in the hub, so the agent answers without it.` });
+      this.publishMeta(chat);
+    }
+    if (!task) {
+      // Without a task there is no material (a hub that stopped while the user removed the task may have left it).
+      this.deleteTaskMaterial(chat.id);
+      return null;
+    }
+    if (task.title !== ref?.title) chat.task = { id: task.id, title: task.title };
+    const folder = this.taskFolder(chat.id);
+    const version = materialVersion(task);
+    const cached = this.prepared.get(chat.id);
+    if (cached?.version === version && fs.existsSync(folder)) return cached;
+    try {
+      const material = await buildTaskMaterial(this.options.store, task);
+      // The chat was deleted, or its task changed, while the material was built.
+      if (this.chats.get(chat.id) !== chat || chat.task?.id !== task.id) return null;
+      writeMaterial(folder, material.files);
+      const prepared: PreparedTask = { version, material, overviewHash: createHash("sha256").update(material.overview).digest("hex") };
+      this.prepared.set(chat.id, prepared);
+      return prepared;
+    } catch (error) {
+      this.addItem(chat, { kind: "error", text: `Could not prepare the context of task ${task.id} (${errorMessage(error)}); the agent answers without it.` });
+      return null;
+    }
+  }
+
+  /** The folder with the material of the chat's task (inside the chat's own folder, so it goes with the chat). */
+  private taskFolder(id: string): string {
+    return path.join(this.options.store.chatDir(id), "task");
+  }
+
+  /** Forgets the chat's task material and deletes its folder. */
+  private deleteTaskMaterial(id: string): void {
+    this.prepared.delete(id);
+    try {
+      fs.rmSync(this.taskFolder(id), { recursive: true, force: true, maxRetries: 3 });
+    } catch (error) {
+      console.warn(`[chat] Could not delete the task material of chat ${id}: ${errorMessage(error)}`);
+    }
+  }
+
+  private taskRef(value: unknown): ChatTaskRef {
+    if (typeof value !== "string") throw new HttpError(400, "'taskId' must be a string");
+    const task = this.options.store.getTask(value.trim());
+    if (!task) throw new HttpError(400, `Task ${value.trim()} not found`);
+    return { id: task.id, title: task.title };
   }
 
   /** The chat's open session: resumed after the hub restarted, else new. */
@@ -540,6 +671,8 @@ export class ChatService {
     else if (outcome.aborted) this.addItem(chat, { kind: "info", text: "Stopped." });
     chat.status = "idle";
     delete chat.activity;
+    // Material the answer could still read after the user changed the task goes (the next message prepares the new one).
+    if (!this.prepared.has(chat.id)) this.deleteTaskMaterial(chat.id);
     this.touch(chat);
     this.publishMeta(chat);
     this.scheduleIdleClose(chat.id);
@@ -556,7 +689,9 @@ export class ChatService {
       privateWorkspace: !chat.repoId,
       allowed: chat.allowed,
       scratchRoots: this.options.scratchRoots,
-      readRoots: this.options.hubSkills?.dir ? [this.options.hubSkills.dir] : [],
+      // The hub's skills, and the chat's task material (which an answer may still read after the user changed the
+      // task), may be read without asking (never written).
+      readRoots: [...(this.options.hubSkills?.dir ? [this.options.hubSkills.dir] : []), this.taskFolder(chat.id)],
     });
     if (verdict.kind === "approve") return Promise.resolve({ kind: "approve-once" });
     if (verdict.kind === "reject") return Promise.resolve({ kind: "reject", feedback: verdict.feedback });
@@ -676,9 +811,9 @@ export function isChatSkill(name: string): boolean {
   return name === "code-review" || name.endsWith("-best-practices");
 }
 
-/** The chat for the list: everything but the conversation. */
+/** The chat for the list: everything but the conversation (and the hub's own bookkeeping). */
 export function summarize(chat: Chat): ChatSummary {
-  const { items, ...rest } = chat;
+  const { items, taskDelivered, ...rest } = chat;
   const messages = items.filter((item) => item.kind === "user" || item.kind === "assistant");
   const last = messages.at(-1)?.text;
   return {
@@ -730,6 +865,61 @@ function withRecap(chat: Chat, text: string): string {
   }
   if (!lines.length) return text;
   return ["Your earlier session in this chat could not be restored. The conversation so far:", "<conversation>", ...lines, "</conversation>", "", text].join("\n");
+}
+
+/**
+ * What the agent gets of the chat's task with a message: where the task's material is, what each file holds, how to
+ * see the task's code when its repository is the chat's workspace, and the task's overview.
+ */
+function taskContextBlock(chat: Chat, material: TaskMaterial, folder: string): string {
+  const code = material.code;
+  const base = code?.base.slice(0, 10);
+  const inWorkspace = code && chat.repoId === material.repoId
+    ? `The task's repository is your working directory: the task's work is on \`${code.head}\` (base commit ${base}). Look at it with read-only git, e.g. \`git diff ${base}..${code.head}\`, \`git log ${base}..${code.head}\` or \`git show ${code.head}:<path>\`, whatever your working copy has checked out. `
+    : "";
+  return [
+    `[Task context from Agent Hub: The user picked task ${material.taskId} of the hub as the context of this chat: answer their questions based on this task. The overview below replaces any earlier task context. The task's full material is in ${folder}, which you can read without approval:`,
+    ...material.files.map((file) => `- ${file.path}: ${file.about}`),
+    `${inWorkspace}Read the files you need before you answer about details, and say so when the material does not cover something.]`,
+    "<task-overview>",
+    material.overview,
+    "</task-overview>",
+  ].join("\n");
+}
+
+/** What an agent that was given a task the chat no longer has is told: the user took the task away, or the hub deleted it. */
+function droppedTaskNote(task: ChatTaskDelivery, deleted: boolean): string {
+  return deleted
+    ? `Task ${task.taskId} ("${task.title}"), the context of this chat, was deleted from the hub, and its material with it. Answer without it.`
+    : `The user removed task ${task.taskId} ("${task.title}") as this chat's context. From now on, answer without it unless they ask about it.`;
+}
+
+/**
+ * Writes the material's files to the folder, replacing what was there. Files are overwritten in place and stale ones
+ * removed one by one, so a file the user has open elsewhere does not stop the others from being written.
+ */
+function writeMaterial(folder: string, files: readonly MaterialFile[]): void {
+  const targets = new Map(files.map((file) => [path.join(folder, ...file.path.split("/")), file.content]));
+  let existing: fs.Dirent[] = [];
+  try {
+    existing = fs.readdirSync(folder, { recursive: true, withFileTypes: true });
+  } catch {
+    // No folder yet.
+  }
+  for (const entry of existing) {
+    const file = path.join(entry.parentPath, entry.name);
+    if (!entry.isFile() || targets.has(file)) continue;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // A stale file in use stays; the agent is told which files the material has.
+    }
+  }
+  for (const [file, content] of targets) {
+    if (!isInside(folder, file)) continue;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, "utf8");
+  }
 }
 
 const toolItemId = (toolCallId: string) => `tool-${toolCallId}`;

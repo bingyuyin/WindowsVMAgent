@@ -895,8 +895,8 @@ export interface TaskHeadInfo {
 
 const STAGE_NAMES: Record<StageKind, string> = { design: "Design", coding: "Coding", testing: "Execute & verify", document: "Document" };
 
-/** One stage's state in words, for the manager re-planning the task. */
-function stageState(task: Task, stage: Stage): string {
+/** One stage's state in words, for the manager re-planning the task (and for chats that answer from the task). */
+export function stageState(task: Task, stage: Stage): string {
   const rounds = stage.rounds.filter((round) => round.review?.by !== "user");
   const last = rounds.at(-1)?.n ?? 0;
   const lastReview = [...stage.rounds].reverse().find((round) => round.review && round.review.by !== "user")?.review;

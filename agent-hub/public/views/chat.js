@@ -2,6 +2,7 @@ import { del, get, patch, post } from "../lib/api.js";
 import { chip, compactNumber, confirmDialog, h, relTime, setContent, spinner, toast } from "../lib/dom.js";
 import { renderDiff, renderMarkdown } from "../lib/markdown.js";
 import { dropChat, state, subscribe, upsertChat } from "../lib/store.js";
+import { taskPicker } from "../lib/taskPicker.js";
 import { loadModels, modelOptions } from "./models.js";
 
 /** The choices a new chat starts with: the ones used last time. */
@@ -69,7 +70,7 @@ export function chatView(root, { params }) {
                 chat.status === "running" ? h("span", { class: "chat-dot", title: "Answering" }) : null,
                 h("span", { class: "ellipsis" }, chat.title),
               ),
-              h("div", { class: "muted small ellipsis" }, `${chat.repoName ?? "No workspace"} · ${chat.model} · ${relTime(chat.updatedAt)}`),
+              h("div", { class: "muted small ellipsis" }, `${chat.repoName ?? "No workspace"}${chat.task ? ` · ${chat.task.id}` : ""} · ${chat.model} · ${relTime(chat.updatedAt)}`),
               chat.pendingApprovals ? h("span", { class: "chip chip-attention" }, "Needs your approval") : null,
             ),
           )
@@ -78,7 +79,7 @@ export function chatView(root, { params }) {
   }
 }
 
-/** A chat that has not started yet: workspace, access and model, then the first message. */
+/** A chat that has not started yet: workspace, access, task and model, then the first message. */
 function newChat(main) {
   const modelSelect = h("select", { class: "input input-sm", "aria-label": "Model", title: "Model" });
   const repoSelect = h("select", { class: "input" });
@@ -89,6 +90,16 @@ function newChat(main) {
   );
   const repoHelp = h("small", { class: "muted" });
   const accessHelp = h("small", { class: "muted" });
+  const taskHelp = h("small", { class: "muted" });
+  let chosenTask = null;
+  const picker = taskPicker({
+    onChange: (task) => {
+      chosenTask = task;
+      // The task's repository is the natural workspace: there the agent can also read the task's branch.
+      if (task && state.repos.some((repo) => repo.id === task.repoId)) repoSelect.value = task.repoId;
+      describe();
+    },
+  });
   const text = composerInput("Ask Copilot anything… (Enter to send, Shift+Enter for a new line)");
   const sendButton = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
   const form = h("form", { class: "chat-composer", onsubmit: start }, text, h("div", { class: "chat-toolbar" }, modelSelect, h("span", { class: "grow" }), sendButton));
@@ -102,7 +113,11 @@ function newChat(main) {
         "div",
         { class: "grow" },
         h("h1", {}, "New chat"),
-        h("p", { class: "muted small" }, "Chat live with a Copilot agent. Pick a model and, if the agent should work on code, one of your registered repositories."),
+        h(
+          "p",
+          { class: "muted small" },
+          "Chat live with a Copilot agent. Pick a model and, if the agent should work on code, one of your registered repositories. To ask about one of the hub's tasks, pick it as the task context.",
+        ),
       ),
     ),
     h(
@@ -110,6 +125,13 @@ function newChat(main) {
       { class: "chat-setup" },
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Workspace (optional)"), repoSelect, repoHelp),
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Access"), accessSelect, accessHelp),
+      h(
+        "div",
+        { class: "field chat-setup-task", role: "group", "aria-labelledby": "chat-task-label" },
+        h("span", { class: "field-label", id: "chat-task-label" }, "Task context (optional)"),
+        picker.element,
+        taskHelp,
+      ),
     ),
     h(
       "div",
@@ -139,13 +161,19 @@ function newChat(main) {
         ? "The agent gets an empty folder of its own. Pick a repository for questions and changes about its code."
         : "The agent gets an empty folder of its own. Register a repository to chat about its code.";
     accessHelp.textContent = ACCESS[accessSelect.value].help;
+    const task = chosenTask ? (state.tasks.get(chosenTask.id) ?? chosenTask) : null;
+    taskHelp.textContent = task
+      ? `The agent answers from ${task.id}: its request, plan, results, review comments, documents, code changes and history.${
+          task.branch && repo && repo.id === task.repoId ? ` In ${repo.name} it can also read the task's branch ${task.branch}.` : ""
+        }`
+      : "Pick one of the hub's tasks to ask about it: the agent then answers from the task's request, plan, results, review comments, documents, code changes and history.";
   };
   repoSelect.addEventListener("change", describe);
   accessSelect.addEventListener("change", describe);
   describe();
   fillModels(modelSelect, pref(PREFS.model) || state.settings?.authorModel, sendButton);
   text.focus();
-  return () => undefined;
+  return () => picker.close();
 
   async function start(event) {
     event.preventDefault();
@@ -160,7 +188,13 @@ function newChat(main) {
     }
     sendButton.disabled = true;
     try {
-      const chat = await post("/api/chats", { model: modelSelect.value, repoId: repoSelect.value || undefined, access: accessSelect.value, text: message });
+      const chat = await post("/api/chats", {
+        model: modelSelect.value,
+        repoId: repoSelect.value || undefined,
+        access: accessSelect.value,
+        taskId: chosenTask?.id,
+        text: message,
+      });
       savePref(PREFS.model, modelSelect.value);
       savePref(PREFS.repo, repoSelect.value);
       savePref(PREFS.access, accessSelect.value);
@@ -193,11 +227,12 @@ function openChat(main, chatId) {
   );
   const sendButton = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
   const stopButton = h("button", { class: "btn btn-danger-outline", type: "button", hidden: true, onclick: stop }, "Stop");
+  const picker = taskPicker({ compact: true, onChange: (task) => update({ taskId: task ? task.id : null }) });
   const form = h(
     "form",
     { class: "chat-composer", onsubmit: send },
     text,
-    h("div", { class: "chat-toolbar" }, modelSelect, accessSelect, h("span", { class: "grow" }), stopButton, sendButton),
+    h("div", { class: "chat-toolbar" }, modelSelect, accessSelect, picker.element, h("span", { class: "grow" }), stopButton, sendButton),
   );
   text.addEventListener("keydown", sendOnEnter(form));
   setContent(
@@ -253,6 +288,7 @@ function openChat(main, chatId) {
     closed = true;
     source.close();
     unsubscribe();
+    picker.close();
     for (const stream of streams.values()) cancelAnimationFrame(stream.frame);
   }
 
@@ -279,8 +315,9 @@ function openChat(main, chatId) {
   }
 
   function applyMeta(summary) {
+    // The summary has every field of the chat but its conversation; fields it lacks were removed (a task, an activity).
     const { messages: _count, lastMessage: _last, pendingApprovals: _pending, ...fields } = summary;
-    chat = { ...chat, ...fields, items: chat.items };
+    chat = { ...fields, items: chat.items };
     renderMeta();
   }
 
@@ -291,6 +328,17 @@ function openChat(main, chatId) {
     setContent(
       meta,
       chip(chat.repoName ? `Workspace: ${chat.repoName}` : "No workspace", "outline", chat.workspace),
+      chat.task
+        ? h(
+            "a",
+            {
+              class: "chip chip-info-soft chat-task-chip",
+              href: `#/tasks/${encodeURIComponent(chat.task.id)}`,
+              title: `The agent answers from task ${chat.task.id}: ${chat.task.title}. Click to open the task.`,
+            },
+            `Task: ${chat.task.id} · ${chat.task.title}`,
+          )
+        : null,
       chat.allowed?.edits ? allowance("Edits allowed", { edits: false }) : null,
       chat.allowed?.commands ? allowance("Commands allowed", { commands: false }) : null,
       tokens ? h("span", { class: "muted small", title: `${chat.usage.inputTokens} in / ${chat.usage.outputTokens} out` }, `${compactNumber(tokens)} tokens`) : null,
@@ -298,6 +346,7 @@ function openChat(main, chatId) {
     if (![...modelSelect.options].some((option) => option.value === chat.model)) modelSelect.append(h("option", { value: chat.model }, chat.model));
     modelSelect.value = chat.model;
     accessSelect.value = chat.access;
+    picker.set(chat.task ?? null);
     sendButton.hidden = running;
     stopButton.hidden = !running;
     working.hidden = !running;
@@ -451,7 +500,7 @@ function openChat(main, chatId) {
   async function update(fields) {
     try {
       const summary = await patch(url, fields);
-      applyMeta(summary);
+      if (chat) applyMeta(summary);
       upsertChat(summary);
     } catch (error) {
       toast(error.message, "error");
