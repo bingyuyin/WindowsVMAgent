@@ -534,6 +534,12 @@ The **Agents** page shows the work from the agents' side, updated live over Serv
   results). Click a node to open the task.
 - **Pipeline** mode: one row per task with its stage lanes (author → reviewer ↺ comment resolver;
   test executor ↺ test fixer), the current step highlighted and each round's outcome.
+- **Retrospectives**: a finished task whose [retrospective](#retrospective-improving-the-agents-environment)
+  runs stays on the page (even without **Show finished tasks**). Its chip reads *Retrospective*, its
+  **Retrospective agent** works under it like any sub-agent (what it reads now, heartbeat, last message),
+  the pipeline gets a *Retrospective* lane after the stages, and the feed shows the manager's messages
+  with it: the request, the session start, the assignment, its submission and the outcome. Afterwards
+  the agent shows how many proposals wait for your triage; click it to open the task's Retrospective tab.
 - **Manager ↔ agents** feed: every message the manager exchanges — plans, session starts, assignments,
   submissions, review requests, verdicts, test results, nudges, monitoring check-ins, recoveries,
   questions/answers and releases — filterable by task.
@@ -774,8 +780,9 @@ its session. The Context tab lists the technology skills and each agent card the
 
 When a task has finished, **🔍 Retrospective** (on the task page, or its **Retrospective** tab) looks back
 on how its agents worked and proposes changes to their *environment* - the files, checks and tools that
-steer them - so that the next task runs with less friction. It follows the hybrid, hub-first design of
-T-041 and never runs on its own: only this action starts it.
+steer them - so that the next task runs with less friction. It is based on design T-041, hub-first, and
+never runs on its own: only this action starts it. The repository needs nothing for it - no retro skill,
+routing map or other setup of its own: whatever the repository should change comes back as a proposal.
 
 1. **Evidence, without a model.** The hub computes the run's numbers from the task's record and
    timeline - rounds and verdicts per stage, review comments, unit-test fix loops, test runs, tool calls
@@ -794,8 +801,7 @@ T-041 and never runs on its own: only this action starts it.
    web or MCP tools and refuses any read that reaches elsewhere - the hub's task data, the agents'
    session logs, other folders. Its skill folders are the ones in the copy, whatever a task's record
    (perhaps loaded by Data sync) says. It follows the hub's retro skill, [`manual-skills/retro`](manual-skills/retro/SKILL.md),
-   which lives outside `skills/` so that no task agent can load it, and a repository's own retro
-   routing map when there is one (a skill named `agent-retro`, or `docs/agent-retro/SKILL.md`).
+   which lives outside `skills/` so that no task agent can load it.
 3. **Ranked proposals.** It looks for friction in seven categories (navigation, automated checks, coding
    standards, always-loaded text, tool economy, rules without effect, information access) and submits
    proposals, each with its target (the repository's agent setup, its CI, or Agent Hub), fix type
@@ -809,7 +815,8 @@ T-041 and never runs on its own: only this action starts it.
    again** replaces it.
 
 A retrospective runs alongside other tasks, keeps the task busy (it cannot be deleted or replaced by
-Data sync meanwhile) and can be stopped. Its session and copy are removed when it ends. One the hub
+Data sync meanwhile) and can be stopped. The **Agents** page shows it at work (see
+[Agents view](#agents-view-the-manager-and-its-sub-agents)). Its session and copy are removed when it ends. One the hub
 stopped in the middle is marked failed (run it again); the hub removes its copy at the next start.
 A session the runtime could not delete (it was not running) stays on record and is deleted once the
 runtime is signed in again. Proposals loaded by Data sync keep their links to the to-dos that came

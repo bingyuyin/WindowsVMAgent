@@ -3143,6 +3143,26 @@ details > summary {
 .org .node-icon-text.role-peer-reviewer {
   fill: #39c5cf;
 }
+
+/* ---- retrospective agent ----------------------------------------------------------------------------- */
+
+.role-retro {
+  background: color-mix(in srgb, #db61a2 18%, transparent);
+  color: #db61a2;
+}
+.hero-icon.role-retro,
+.agent-icon.role-retro,
+.pipe-icon.role-retro,
+.roster-icon.role-retro {
+  background: color-mix(in srgb, #db61a2 22%, transparent);
+  color: #db61a2;
+}
+.org .node-icon.role-retro {
+  fill: color-mix(in srgb, #db61a2 22%, transparent);
+}
+.org .node-icon-text.role-retro {
+  fill: #db61a2;
+}
 .org .msg-dot.k-plan {
   fill: var(--violet);
 }

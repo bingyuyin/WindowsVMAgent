@@ -505,8 +505,10 @@ export function planLoad(snapshot: Snapshot, local: LocalState, options: { keepL
         task.retro.error = "The data was pushed while a retrospective of this task ran. Run it again.";
         task.retro.finishedAt ??= nowIso();
         delete task.retro.activity;
+        delete task.retro.heartbeatAt;
       }
       // Proposals made into to-dos point at those to-dos here (or at none, when they did not come along).
+      task.retro.candidates = task.retro.candidates.filter((candidate) => isObject(candidate));
       for (const candidate of task.retro.candidates) {
         const local = candidate.todoId ? todos.ids.get(candidate.todoId) : undefined;
         if (local) candidate.todoId = local;

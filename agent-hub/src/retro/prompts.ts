@@ -11,8 +11,6 @@ export interface RetroEnvironment {
   hubSkillsDir?: string;
   /** The hub's agent prompts and docs (read-only), for proposals to the hub. */
   hubReadRoots: readonly string[];
-  /** The repository's retro routing map (repository-relative), when it has one. */
-  routingMap?: string;
 }
 
 /** The serialized evidence stays well inside a model's context window; past this it is cut, and the cut is a gap. */
@@ -67,9 +65,8 @@ export function retroPrompt(task: Pick<Task, "id">, evidence: RetroEvidence, set
     "```json",
     JSON.stringify(setup, null, 1),
     "```",
-    ...(env.routingMap
-      ? ["", `The repository has a retro routing map: read \`${env.routingMap}\` first (with the view tool) and route your proposals to the files it names.`]
-      : []),
+    "",
+    "The repository needs nothing for a retrospective - no retro skill or map of its own. Work with whatever setup it has, even none: what it lacks, and every change it needs, is a proposal.",
     "",
     "## The hub's agent setup",
     "",

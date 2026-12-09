@@ -22,7 +22,7 @@ const ROUTES = [
   { pattern: /^#\/login$/, view: loginView, public: true },
   { pattern: /^#\/models$/, view: modelsView },
   { pattern: /^#\/tasks\/new$/, view: newTaskView, nav: "tasks" },
-  { pattern: /^#\/tasks\/([\w-]+)$/, view: taskDetailView, nav: "tasks" },
+  { pattern: /^#\/tasks\/([\w-]+)(?:\?tab=([\w-]+))?$/, view: taskDetailView, nav: "tasks" },
   { pattern: /^#\/tasks$/, view: tasksView, nav: "tasks" },
   // A chat, or a new one; `#/chat?task=T-001` starts it about that task.
   { pattern: /^#\/chat(?:\/([\w-]+))?(?:\?([^#]*))?$/, view: chatView, nav: "chat", wide: true },

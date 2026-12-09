@@ -1068,6 +1068,8 @@ export interface TaskRetro {
   sessionId?: string;
   /** What the retro agent is doing right now. */
   activity?: string;
+  /** The retro agent's last sign of life (any event of its session), while it runs. */
+  heartbeatAt?: string;
   metrics?: RetroMetrics;
   /** Evidence the hub withheld (it could not make it safe) or could not find. */
   gaps: string[];

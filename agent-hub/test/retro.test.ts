@@ -18,6 +18,7 @@ import { HUB_READ_ROOTS } from "../src/retro/runner.ts";
 import { buildTaskMaterial } from "../src/taskContext.ts";
 import { TodoService } from "../src/todos.ts";
 import type { Task, TaskEvent } from "../src/types.ts";
+import { summarizeTask, type TaskSummary } from "../src/workflow/summary.ts";
 import { createHarness, git, hang, steps, submitReview, submitWork, waitFor, writeFile, type Step } from "./helpers.ts";
 
 type Candidate = RetroSubmissionInput["candidates"][number];
@@ -258,15 +259,27 @@ describe("retrospective evidence", () => {
 
 describe("retrospectives of tasks", () => {
   test("looks back on a finished task: a confined agent reads sanitized evidence, and its ranked proposals wait for the user's triage", async () => {
-    let seen: { spec: AgentSpec; prompt: string; readme: string; gitFile: boolean; gitExit: number | null; sessionId?: string } | null = null;
+    let seen: {
+      spec: AgentSpec;
+      prompt: string;
+      readme: string;
+      gitFile: boolean;
+      gitExit: number | null;
+      sessionId?: string;
+      summary?: TaskSummary["retro"];
+    } | null = null;
     const retroStep: Step = async (spec, prompt) => {
+      // Any event of its session is a sign of life, which the Agents page shows.
+      spec.observer.onHeartbeat();
+      const running = h.store.getTask(spec.taskId)!;
       seen = {
         spec,
         prompt,
         readme: fs.readFileSync(path.join(spec.workingDirectory, "README.md"), "utf8"),
         gitFile: fs.statSync(path.join(spec.workingDirectory, ".git")).isFile(),
         gitExit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: spec.workingDirectory, windowsHide: true }).status,
-        sessionId: h.store.getTask(spec.taskId)?.retro?.sessionId,
+        sessionId: running.retro?.sessionId,
+        summary: summarizeTask(running).retro,
       };
       if (spec.submit.kind !== "retro") throw new Error("the retro agent submits a retrospective");
       const submit = spec.submit;
@@ -285,7 +298,7 @@ describe("retrospectives of tasks", () => {
         "code-reviewer": [submitReview("approve")],
         retro: [retroStep],
       },
-      { files: { ".github/skills/api-style/SKILL.md": "---\nname: api-style\ndescription: How the APIs look\n---\n# API style\n", "docs/agent-retro/SKILL.md": "# Retro routing\n" } },
+      { files: { ".github/skills/api-style/SKILL.md": "---\nname: api-style\ndescription: How the APIs look\n---\n# API style\n" } },
     );
     try {
       const created = await h.runner.submit({ description: "Add a.js. The staging password=hunter2 must not leak.", kind: "coding", repoId: "sample" });
@@ -296,7 +309,7 @@ describe("retrospectives of tasks", () => {
       git(h.repoPath, "add", "staged.txt");
       // A record loaded by Data sync could name folders outside the repository: the retro agent goes by the copy's.
       task.context!.skillRoots = ["../../.."];
-      task.context!.skills.push({ name: "agent-retro", description: "d", path: "../../../tasks/T-001/events.jsonl", source: "repo" });
+      const logged = h.store.recentComm({ taskId: task.id, limit: 1000 }).length;
       h.runner.startRetro(task.id, { model: "fake-retro" });
       assert.equal(task.retro?.status, "running");
       assert.throws(() => h.runner.startRetro(task.id), /A retrospective of this task is already running/);
@@ -315,13 +328,13 @@ describe("retrospectives of tasks", () => {
         ],
       );
       assert.deepEqual([retro.metrics?.rounds, retro.metrics?.changesRequested, retro.model, retro.sha], [1, 0, "fake-retro", task.baseSha]);
-      assert.ok(retro.finishedAt && !retro.activity);
+      assert.ok(retro.finishedAt && !retro.activity && !retro.heartbeatAt);
 
-      const { spec, prompt, readme, gitFile, gitExit, sessionId } = seen!;
+      const { spec, prompt, readme, gitFile, gitExit, sessionId, summary } = seen!;
       assert.deepEqual([spec.role, spec.model, spec.readOnly, spec.confined, spec.readRoots], ["retro", "fake-retro", true, true, HUB_READ_ROOTS]);
       assert.ok(spec.workingDirectory.startsWith(path.join(h.worktreesDir, "retro")), spec.workingDirectory);
       assert.deepEqual(spec.skillDirectories, [path.join(spec.workingDirectory, ".github", "skills")]);
-      assert.match(prompt, /The repository has a retro routing map: read `docs\/agent-retro\/SKILL\.md` first/);
+      assert.match(prompt, /The repository needs nothing for a retrospective - no retro skill or map of its own/);
       assert.equal(readme.replace(/\r\n/g, "\n"), "# Sample\n", "a copy of the task's base commit");
       assert.ok(gitFile && gitExit !== 0, "with no git repository: git fails there instead of finding the hub's or the task's");
       assert.equal(sessionId, `fake-retro-${h.driver.started.indexOf(spec) + 1}`, "its session is on record while it runs");
@@ -334,6 +347,37 @@ describe("retrospectives of tasks", () => {
       assert.match(prompt, /password=\[redacted\]/);
       assert.doesNotMatch(prompt, /hunter2/);
       assert.match(prompt, /## The repository's agent setup \(at the task's base commit\)/);
+
+      // The Agents page sees the retrospective agent at work, and the manager's messages with it.
+      assert.deepEqual(
+        { ...summary, startedAt: undefined, heartbeatAt: Boolean(summary?.heartbeatAt) },
+        { status: "running", model: "fake-retro", activity: "Reading the evidence", startedAt: undefined, heartbeatAt: true, toolCalls: 0, proposals: 0, undecided: 0 },
+      );
+      assert.deepEqual(
+        { ...summarizeTask(task).retro, startedAt: undefined, finishedAt: undefined },
+        { status: "done", model: "fake-retro", startedAt: undefined, finishedAt: undefined, toolCalls: 0, proposals: 2, undecided: 2 },
+      );
+      const messages = h.store.recentComm({ taskId: task.id, limit: 1000 }).slice(logged);
+      assert.deepEqual(
+        messages.map((entry) => [entry.from, entry.to, entry.kind]),
+        [
+          ["user", "manager", "lifecycle"],
+          ["manager", "retro", "spawn"],
+          ["manager", "retro", "assign"],
+          ["retro", "manager", "submit"],
+          ["manager", "retro", "release"],
+          ["manager", "user", "lifecycle"],
+        ],
+      );
+      assert.match(messages[0]!.text, /^Retrospective requested on fake-retro/);
+      assert.match(messages[1]!.text, /^Started a retrospective session on fake-retro \(read-only, no commands\): a copy of sample at [0-9a-f]{10} and the hub's sanitized evidence of \d+ timeline events \(\d+ redacted\)$/);
+      assert.equal(messages[3]!.text, "Submitted 2 proposals (1 high, 1 low): One review round was spent on a missing null check.");
+      assert.equal(messages[4]!.text, "Closed the session (done)");
+      assert.equal(messages[5]!.text, "Retrospective ready: 2 proposals (1 high, 1 low) to triage - repository 1, Agent Hub 1");
+      assert.ok(
+        messages.every((entry) => entry.stage === undefined && entry.round === undefined),
+        "they are about the task as a whole, not the stage it ended in",
+      );
 
       // The user triages the proposals.
       assert.equal(h.runner.decideRetro(task.id, "R1", "accepted").retro!.candidates[0]!.decision, "accepted");
@@ -380,6 +424,12 @@ describe("retrospectives of tasks", () => {
       assert.throws(() => h.runner.startRetro(task.id, { model: 5 }), /'model' must be a string/);
 
       // Stopped by the user.
+      const logSince = (at: number) =>
+        h.store
+          .recentComm({ taskId: task.id, limit: 1000 })
+          .slice(at)
+          .map((entry) => `${entry.from}>${entry.to} ${entry.kind}: ${entry.kind === "spawn" ? "…" : entry.text}`);
+      let mark = logSince(0).length;
       h.runner.startRetro(task.id);
       await waitFor(() => (h.driver.prompts.retro?.length ?? 0) === 1);
       h.runner.cancelRetro(task.id);
@@ -388,12 +438,26 @@ describe("retrospectives of tasks", () => {
       assert.equal(task.retro?.model, "fake-author", "the manager's model by default (the author model when none is set)");
       assert.throws(() => h.runner.cancelRetro(task.id), /No retrospective of this task is running/);
       assert.equal(fs.readdirSync(path.join(h.worktreesDir, "retro")).length, 0, "its checkout is gone");
+      assert.deepEqual(logSince(mark), [
+        "user>manager lifecycle: Retrospective requested on fake-author: look back on the run and propose changes to the agents' environment",
+        "manager>retro spawn: …",
+        "manager>retro assign: Look back on the run and propose changes to the agents' environment: the repository's agent setup, its CI and Agent Hub",
+        "user>manager lifecycle: Stop requested; stopping the retrospective agent",
+        "manager>retro release: Closed the session (stopped)",
+        "manager>user lifecycle: Retrospective stopped before it finished",
+      ]);
 
       // No submission, even after a reminder.
+      mark = logSince(0).length;
       h.runner.startRetro(task.id);
       await h.runner.idle();
       assert.deepEqual([task.retro?.status, task.retro?.error], ["failed", "The retrospective agent finished without submitting its findings"]);
       assert.match(h.driver.prompts.retro![2]!, /Your turn ended without calling `submit_retro`/);
+      assert.deepEqual(logSince(mark).slice(-3), [
+        "manager>retro nudge: Your turn ended without submit_retro - submit your findings",
+        "manager>retro release: Closed the session (failed)",
+        "manager>user lifecycle: Retrospective failed: The retrospective agent finished without submitting its findings",
+      ]);
 
       // One that ends while the runtime is not running keeps its session on record until the runtime can delete it.
       h.runner.startRetro(task.id);
@@ -413,8 +477,10 @@ describe("retrospectives of tasks", () => {
       fs.mkdirSync(leftover, { recursive: true });
       fs.writeFileSync(path.join(leftover, "README.md"), "# Sample\n");
       h.setReady(false);
+      mark = logSince(0).length;
       h.newRunner().init();
       assert.deepEqual([task.retro?.status, task.retro?.error], ["failed", "The hub stopped while the retrospective ran. Run it again."]);
+      assert.deepEqual(logSince(mark), ["manager>user lifecycle: Retrospective failed: The hub stopped while the retrospective ran. Run it again."]);
       assert.equal(fs.existsSync(leftover), false);
       const restarted = h.newRunner();
       restarted.init();

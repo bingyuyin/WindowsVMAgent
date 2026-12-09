@@ -222,6 +222,7 @@ describe("data sync", () => {
         sha: looked.baseSha!,
         sessionId: "devbox-retro",
         activity: "Reading the evidence",
+        heartbeatAt: new Date().toISOString(),
         gaps: [],
         candidates: [proposal("R1", "TD-001"), proposal("R2", "TD-099")],
         toolCalls: 3,
@@ -276,7 +277,11 @@ describe("data sync", () => {
       assert.equal(done.workspaceRoot, undefined);
       assert.deepEqual(done.sessions, []);
       assert.ok(done.agents?.length && done.agents.every((agent) => agent.sessionId === undefined && agent.workspace === undefined));
-      assert.deepEqual([done.retro?.status, done.retro?.sessionId, done.retro?.activity, done.retro?.toolCalls], ["failed", undefined, undefined, 3], "nor does its retrospective run here");
+      assert.deepEqual(
+        [done.retro?.status, done.retro?.sessionId, done.retro?.activity, done.retro?.heartbeatAt, done.retro?.toolCalls],
+        ["failed", undefined, undefined, undefined, 3],
+        "nor does its retrospective run here",
+      );
       assert.deepEqual(
         done.retro?.candidates.map((item) => item.todoId),
         ["TD-003", undefined],
@@ -482,6 +487,9 @@ describe("data sync", () => {
       ["tasks/T-007/task.json", json(fakeTask("T-007", 7, 7, { agents: "x" as unknown as Task["agents"] }))],
       ["tasks/T-008/task.json", json(fakeTask("T-008", 8, 8, { stages: [{ kind: "coding" }] as unknown as Task["stages"] }))],
       ["tasks/T-010/task.json", json(fakeTask("T-010", 10, 10, { review: { target: null } } as unknown as Partial<Task>))],
+      // A malformed retrospective does not cost the task: the load drops it, or the proposals that are not records.
+      ["tasks/T-011/task.json", json(fakeTask("T-011", 11, 11, { retro: { status: "done", model: "m" } } as unknown as Partial<Task>))],
+      ["tasks/T-012/task.json", json(fakeTask("T-012", 12, 12, { retro: { status: "done", model: "m", candidates: [null, { id: "R1", todoId: "TD-002" }] } } as unknown as Partial<Task>))],
       // Files Windows treats specially, or with very long names, are not written.
       ["tasks/T-001/CON", Buffer.from("x")],
       ["tasks/T-001/nul.txt", Buffer.from("x")],
@@ -490,10 +498,17 @@ describe("data sync", () => {
       ["todos.json", json([fakeTodo("TD-001", 1, 1, { baseRef: "--upload-pack=evil" }), fakeTodo("TD-002", 2, 2, { baseRef: "release/1.0" })])],
     ]);
     const snapshot = parseSnapshot(files);
-    assert.deepEqual(snapshot.tasks.map((item) => item.task.id), ["T-001"]);
+    assert.deepEqual(snapshot.tasks.map((item) => item.task.id), ["T-001", "T-011", "T-012"]);
     assert.deepEqual([...snapshot.tasks[0]!.files.keys()], ["events.jsonl"]);
     assert.deepEqual(snapshot.todos.map((item) => item.id), ["TD-002"]);
     assert.equal(snapshot.skipped, 9);
+    const loaded = planLoad(
+      snapshot,
+      { tasks: [], todos: [], repos: [], counters: { nextTaskNumber: 1, nextTodoNumber: 1 }, busyTask: () => false, busyTodo: () => false, comm: [] },
+      { keepLowIds: false },
+    ).tasks;
+    assert.equal(loaded.find((item) => item.sourceId === "T-011")!.task.retro, undefined);
+    assert.deepEqual(loaded.find((item) => item.sourceId === "T-012")!.task.retro!.candidates.map((candidate) => [candidate.id, candidate.todoId]), [["R1", "TD-002"]]);
     assert.throws(() => parseSnapshot(new Map([["agent-hub-data.json", json({ format: 2 })]])), httpError(400, /newer version of Agent Hub/));
   });
 

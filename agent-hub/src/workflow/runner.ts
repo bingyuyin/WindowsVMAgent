@@ -214,6 +214,7 @@ export class TaskRunner {
       isTaskActive: (id) => this.running.has(id) || ACTIVE_STATUSES.includes(this.get(id).status),
       publish: (task) => this.publish(task),
       scheduleUpdate: (task) => this.scheduleUpdate(task),
+      comm: (task, entry) => this.comm(task, entry, { ofRun: false }),
     });
   }
 
@@ -1619,15 +1620,19 @@ export class TaskRunner {
     this.deps.bus.publishTask(task.id, { type: "event", event: full });
   }
 
-  /** Records a manager <-> agent message in the manager log and streams it to the Agents view. */
-  private comm(task: Task, entry: NewCommEntry): void {
+  /**
+   * Records a manager <-> agent message in the manager log and streams it to the Agents view. A message of the task's
+   * run is about its current stage and round unless it names its own; one outside the run (a retrospective) is not.
+   */
+  private comm(task: Task, entry: NewCommEntry, options: { ofRun?: boolean } = {}): void {
     if (!this.deps.store.getTask(task.id)) return;
+    const ofRun = options.ofRun ?? true;
     const full = this.deps.store.appendComm({
       ...entry,
       taskId: task.id,
       taskTitle: task.title,
-      stage: entry.stage ?? task.currentStage,
-      round: entry.round ?? (task.currentRound || undefined),
+      stage: entry.stage ?? (ofRun ? task.currentStage : undefined),
+      round: entry.round ?? (ofRun ? task.currentRound || undefined : undefined),
     });
     this.deps.bus.publishGlobal({ type: "comm", entry: full });
   }

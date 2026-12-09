@@ -239,7 +239,8 @@ export function taskDetailView(root, { params }) {
   let stream = null;
   let reconnectTimer = null;
   let disposed = false;
-  let activeTab = "conversation";
+  // A tab the link names (#/tasks/<id>?tab=retro); one the task does not have falls back to the first.
+  let activeTab = params[1] || "conversation";
   let showTools = true;
   let docRound = null;
   let docMode = "rendered";
@@ -355,6 +356,8 @@ export function taskDetailView(root, { params }) {
       task = data.task;
       for (const event of data.events) acceptEvent(event, false);
       renderAll();
+      // Opened on a tab (e.g. the Agents page's link to a retrospective): show it, not the top of the page.
+      if (params[1] && activeTab === params[1]) tabsBar.scrollIntoView({ block: "start" });
       connect();
     } catch (error) {
       setContent(tabBody, h("div", { class: "callout callout-danger" }, error.message));
@@ -3766,8 +3769,8 @@ export function taskDetailView(root, { params }) {
         {},
         "The hub first takes the run's numbers and short excerpts from the task's record and timeline, and removes secrets, identifiers and personal data. The agent sees only that - never the raw logs or session files.",
       ),
-      h("li", {}, "It reads the repository read-only, at the commit the task started from, and the hub's skills and prompts - with read-only commands, no web access and nothing else on this machine."),
-      h("li", {}, "It follows the hub's retro skill, and the repository's retro routing map when there is one (.github/skills/agent-retro)."),
+      h("li", {}, "It reads a copy of the repository's files at the commit the task started from, and the hub's skills and prompts - it runs no commands, has no web access and reads nothing else on this machine."),
+      h("li", {}, "The repository needs nothing for it: no retro skill or setup of its own. Changes it should make come back as proposals for you to decide on."),
     );
   }
 

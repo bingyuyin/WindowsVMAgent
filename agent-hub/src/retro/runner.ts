@@ -3,9 +3,18 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import type { AgentDriver, AgentHandle, AgentObserver } from "../agents/driver.ts";
 import { readFrontmatter, ROLE_SKILLS, skillRootsIn, type HubSkills } from "../context.ts";
-import { exportTree, isInside } from "../git.ts";
+import { exportTree } from "../git.ts";
 import type { Store } from "../store.ts";
-import { RETRO_DECISIONS, type RepoContext, type Repo, type RetroCandidate, type RetroDecision, type Task, type TaskRetro } from "../types.ts";
+import {
+  RETRO_DECISIONS,
+  type NewCommEntry,
+  type Repo,
+  type RetroCandidate,
+  type RetroDecision,
+  type RetroTarget,
+  type Task,
+  type TaskRetro,
+} from "../types.ts";
 import { CancelledError, errorMessage, firstLine, HttpError, nowIso, randomId, settledWithin, truncate } from "../util.ts";
 import { collectEvidence, setupEvidence } from "./evidence.ts";
 import { NUDGE_RETRO, retroPrompt, retroSystemPrompt, type RetroEnvironment } from "./prompts.ts";
@@ -16,9 +25,10 @@ const HUB_ROOT = path.join(import.meta.dirname, "..", "..");
 export const RETRO_SKILL_FILE = path.join(HUB_ROOT, "manual-skills", "retro", "SKILL.md");
 /** What the retro agent may read of the hub itself, for proposals to the hub: its agent prompts and its README. */
 export const HUB_READ_ROOTS = [path.join(HUB_ROOT, "src", "agents"), path.join(HUB_ROOT, "README.md")];
-/** Where repositories keep a retro routing map (design T-041), besides a skill named agent-retro or retro. */
-const ROUTING_MAPS = [".github/skills/agent-retro/SKILL.md", ".agents/skills/agent-retro/SKILL.md", ".claude/skills/agent-retro/SKILL.md", "docs/agent-retro/SKILL.md"];
 const STOP_GRACE_MS = 30_000;
+/** How often the retro agent's last sign of life is published while it streams (as for task agents). */
+const HEARTBEAT_PUBLISH_MS = 30_000;
+const TARGET_NAMES: Record<RetroTarget, string> = { repo: "repository", ci: "CI", hub: "Agent Hub" };
 
 export interface RetroDeps {
   store: Store;
@@ -33,6 +43,8 @@ export interface RetroDeps {
   isTaskActive(id: string): boolean;
   publish(task: Task): void;
   scheduleUpdate(task: Task): void;
+  /** Posts on the manager's message log, which the Agents page shows (a retrospective is outside the task's stages). */
+  comm(task: Task, entry: NewCommEntry): void;
 }
 
 /**
@@ -70,7 +82,9 @@ export class RetroRunner {
       task.retro.error = "The hub stopped while the retrospective ran. Run it again.";
       task.retro.finishedAt ??= nowIso();
       delete task.retro.activity;
+      delete task.retro.heartbeatAt;
       this.deps.store.saveTask(task);
+      this.deps.comm(task, { from: "manager", to: "user", kind: "lifecycle", text: outcome(task.retro) });
     }
     try {
       fs.rmSync(this.folder, { recursive: true, force: true, maxRetries: 3 });
@@ -127,6 +141,7 @@ export class RetroRunner {
       toolCalls: 0,
       usage: { inputTokens: 0, outputTokens: 0, premiumRequests: 0, modelCalls: 0 },
     };
+    this.deps.comm(task, { from: "user", to: "manager", kind: "lifecycle", text: `Retrospective requested on ${model}: look back on the run and propose changes to the agents' environment` });
     this.deps.publish(task);
     const controller = new AbortController();
     const done = this.run(task, repo, task.retro, controller.signal).finally(() => this.runs.delete(task.id));
@@ -137,6 +152,7 @@ export class RetroRunner {
   cancel(task: Task): Task {
     const run = this.runs.get(task.id);
     if (run) {
+      if (!run.controller.signal.aborted) this.deps.comm(task, { from: "user", to: "manager", kind: "lifecycle", text: "Stop requested; stopping the retrospective agent" });
       run.controller.abort();
       return task;
     }
@@ -145,6 +161,8 @@ export class RetroRunner {
     task.retro.status = "cancelled";
     task.retro.finishedAt = nowIso();
     delete task.retro.activity;
+    delete task.retro.heartbeatAt;
+    this.deps.comm(task, { from: "user", to: "manager", kind: "lifecycle", text: "Stopped the retrospective (no agent was working on it on this hub)" });
     this.sweep();
     this.deps.publish(task);
     return task;
@@ -212,7 +230,8 @@ export class RetroRunner {
     };
     try {
       const skill = readFrontmatter((await fsp.readFile(this.deps.skillFile ?? RETRO_SKILL_FILE, "utf8")).replace(/\r\n/g, "\n")).body;
-      const evidence = collectEvidence(task, await store.readEvents(task.id, { limit: Number.MAX_SAFE_INTEGER }));
+      const events = await store.readEvents(task.id, { limit: Number.MAX_SAFE_INTEGER });
+      const evidence = collectEvidence(task, events);
       retro.metrics = evidence.metrics;
       retro.gaps = evidence.gaps;
       this.activity(task, retro, "Copying the repository's files");
@@ -229,7 +248,6 @@ export class RetroRunner {
         sha: retro.sha,
         ...(hubSkills?.dir ? { hubSkillsDir: hubSkills.dir } : {}),
         hubReadRoots,
-        ...(routingMapIn(task.context, copy) ? { routingMap: routingMapIn(task.context, copy) } : {}),
       };
       const allowed = ROLE_SKILLS.retro;
       handle = await driver.start({
@@ -248,7 +266,9 @@ export class RetroRunner {
         submit: {
           kind: "retro",
           onSubmit: (input) => {
-            result.value = normalizeRetro(input, task);
+            const value = normalizeRetro(input, task);
+            result.value = value;
+            this.deps.comm(task, { from: "retro", to: "manager", kind: "submit", text: `Submitted ${proposals(value.candidates)}: ${truncate(firstLine(value.summary), 160)}` });
           },
         },
         observer: this.observer(task, retro),
@@ -256,12 +276,21 @@ export class RetroRunner {
         turnTimeoutMs: store.settings.turnTimeoutMinutes * 60_000,
       });
       retro.sessionId = handle.sessionId;
+      const redactions = evidence.metrics.redactions;
+      this.deps.comm(task, {
+        from: "manager",
+        to: "retro",
+        kind: "spawn",
+        text: `Started a retrospective session on ${retro.model} (read-only, no commands): a copy of ${task.repoName} at ${retro.sha.slice(0, 10)} and the hub's sanitized evidence of ${events.length} timeline event${events.length === 1 ? "" : "s"}${redactions ? ` (${redactions} redacted)` : ""}${evidence.gaps.length ? `; ${evidence.gaps.length} gap${evidence.gaps.length === 1 ? "" : "s"} in it` : ""}`,
+      });
       this.deps.publish(task);
       check();
       this.activity(task, retro, "Reading the evidence");
+      this.deps.comm(task, { from: "manager", to: "retro", kind: "assign", text: "Look back on the run and propose changes to the agents' environment: the repository's agent setup, its CI and Agent Hub" });
       await handle.send(retroPrompt(task, evidence, setupEvidence(task.context), env));
       if (!result.value) {
         check();
+        this.deps.comm(task, { from: "manager", to: "retro", kind: "nudge", text: "Your turn ended without submit_retro - submit your findings" });
         await handle.send(NUDGE_RETRO);
       }
       check();
@@ -276,24 +305,35 @@ export class RetroRunner {
       signal.removeEventListener("abort", abort);
       retro.finishedAt = nowIso();
       delete retro.activity;
+      delete retro.heartbeatAt;
       if (handle) {
         await settledWithin(handle.dispose(), STOP_GRACE_MS);
         // A runtime that is not running deletes nothing: the session then stays on record for `sweep`.
         if (await runtime.deleteSessions([handle.sessionId]).catch(() => false)) delete retro.sessionId;
+        this.deps.comm(task, { from: "manager", to: "retro", kind: "release", text: `Closed the session (${retro.status === "done" ? "done" : retro.status === "cancelled" ? "stopped" : "failed"})` });
       }
       if (dir) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+      this.deps.comm(task, { from: "manager", to: "user", kind: "lifecycle", text: outcome(retro) });
       if (store.getTask(task.id) === task) this.deps.publish(task);
     }
   }
 
   private observer(task: Task, retro: TaskRetro): AgentObserver {
     const ignore = () => undefined;
+    let beatPublished = 0;
     return {
       onDelta: ignore,
       onMessage: ignore,
       onInfo: ignore,
       onError: ignore,
-      onHeartbeat: ignore,
+      onHeartbeat: () => {
+        if (retro.status !== "running") return;
+        retro.heartbeatAt = nowIso();
+        const now = Date.now();
+        if (now - beatPublished < HEARTBEAT_PUBLISH_MS) return;
+        beatPublished = now;
+        this.deps.scheduleUpdate(task);
+      },
       onToolDone: ignore,
       onIntent: (text) => this.activity(task, retro, text),
       onToolStart: (info) => {
@@ -318,11 +358,23 @@ export class RetroRunner {
   }
 }
 
-/**
- * The repository's retro routing map (design T-041): a skill named agent-retro (or retro), or one of the usual files -
- * a file of the copy, whatever path the task's record names.
- */
-function routingMapIn(context: RepoContext | undefined, copy: string): string | undefined {
-  const named = context?.skills.find((skill) => skill.source === "repo" && /^(agent-)?retro$/i.test(skill.name))?.path;
-  return [...(named ? [named] : []), ...ROUTING_MAPS].find((file) => isInside(copy, path.join(copy, file)) && fs.existsSync(path.join(copy, file)));
+/** "2 proposals (1 high, 1 low)" */
+function proposals(candidates: readonly RetroCandidate[]): string {
+  const counts = (["high", "medium", "low"] as const)
+    .map((severity) => [severity, candidates.filter((candidate) => candidate.severity === severity).length] as const)
+    .filter(([, count]) => count)
+    .map(([severity, count]) => `${count} ${severity}`);
+  return `${candidates.length} proposal${candidates.length === 1 ? "" : "s"}${counts.length ? ` (${counts.join(", ")})` : ""}`;
+}
+
+/** What the retrospective came to, for the user. */
+function outcome(retro: TaskRetro): string {
+  if (retro.status === "cancelled") return "Retrospective stopped before it finished";
+  if (retro.status !== "done") return `Retrospective failed: ${truncate(firstLine(retro.error ?? "unknown error"), 200)}`;
+  if (!retro.candidates.length) return "Retrospective ready: nothing worth changing";
+  const targets = (["repo", "ci", "hub"] as const)
+    .map((target) => [TARGET_NAMES[target], retro.candidates.filter((candidate) => candidate.target === target).length] as const)
+    .filter(([, count]) => count)
+    .map(([name, count]) => `${name} ${count}`);
+  return `Retrospective ready: ${proposals(retro.candidates)} to triage - ${targets.join(", ")}`;
 }

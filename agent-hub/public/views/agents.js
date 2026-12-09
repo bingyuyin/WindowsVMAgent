@@ -25,7 +25,7 @@ const PREFS_KEY = "agent-hub.agents-view";
 const AUTHOR = { design: "designer", document: "writer", coding: "coder", testing: "fixer" };
 const REVIEWER = { design: "design-reviewer", document: "doc-reviewer", coding: "code-reviewer", testing: "executor" };
 const RESOLVER = { design: "designer", document: "writer", coding: "resolver", testing: "fixer" };
-const ROLE_ORDER = ["planner", "designer", "design-reviewer", "coder", "code-reviewer", "resolver", "executor", "fixer", "writer", "doc-reviewer", "lead-reviewer", "peer-reviewer"];
+const ROLE_ORDER = ["planner", "designer", "design-reviewer", "coder", "code-reviewer", "resolver", "executor", "fixer", "writer", "doc-reviewer", "lead-reviewer", "peer-reviewer", "retro"];
 const COMM_KINDS = {
   lifecycle: "status",
   plan: "plan",
@@ -70,6 +70,17 @@ const clip = (text, max) => {
 };
 const safeId = (text) => String(text).replace(/[^\w-]/g, "_");
 const partyLabel = (party) => (party === "manager" ? "Manager" : party === "user" ? "You" : (ROLE_LABELS[party] ?? party));
+/** The task's retrospective agent is at work. */
+const retroRunning = (task) => task.retro?.status === "running";
+/** A finished task being looked back on (a task retried meanwhile shows its run instead). */
+const lookingBack = (task) => retroRunning(task) && !ACTIVE.includes(task.status);
+/** The task is shown without "Show finished tasks": it runs, or its retrospective does. */
+const isLive = (task) => ACTIVE.includes(task.status) || retroRunning(task);
+/** A task's sub-agent roles; the retrospective agent joins them once the task has had a retrospective. */
+const rolesOf = (task) => [...rolesForTask(task), ...(task.retro ? ["retro"] : [])];
+/** The task's status chip: while its retrospective runs, that is what happens to it. */
+const taskStatus = (task) => (lookingBack(task) ? { label: "Retrospective", cls: "running" } : statusInfo(task));
+const taskLink = (task, role) => (role === "retro" ? `#/tasks/${task.id}?tab=retro` : `#/tasks/${task.id}`);
 
 function loadPrefs() {
   try {
@@ -81,6 +92,7 @@ function loadPrefs() {
 
 /** Status of one sub-agent role inside a task, including roles that have not started (yet). */
 function agentState(task, role) {
+  if (role === "retro") return retroState(task.retro);
   const agent = (task.agents ?? []).find((candidate) => candidate.role === role) ?? null;
   if (!agent) {
     if (ACTIVE.includes(task.status)) return { key: "pending", label: "Not started", cls: "neutral", agent };
@@ -107,6 +119,31 @@ function agentState(task, role) {
   }
 }
 
+/** The retrospective agent works while the task's retrospective runs. */
+function retroState(retro) {
+  switch (retro?.status) {
+    case "running":
+      return { key: "working", label: "Working", cls: "running", agent: null };
+    case "done":
+      return { key: "done", label: "Done", cls: "success", agent: null };
+    case "failed":
+      return { key: "failed", label: "Failed", cls: "danger", agent: null };
+    default:
+      return { key: "stopped", label: "Stopped", cls: "neutral", agent: null };
+  }
+}
+
+/** What the retrospective agent is doing, or what it came to. */
+function retroLine(retro) {
+  if (retro.status === "running") return `› ${retro.activity || "looking back on the run"}`;
+  if (retro.status === "done") {
+    if (!retro.proposals) return "nothing worth changing";
+    return `${retro.proposals} proposal${retro.proposals === 1 ? "" : "s"} · ${retro.undecided ? `${retro.undecided} to triage` : "all triaged"}`;
+  }
+  if (retro.status === "failed") return `failed: ${retro.error ?? "see the task"}`;
+  return "stopped before it finished";
+}
+
 function pendingHint(task, role) {
   if (!ACTIVE.includes(task.status)) {
     return role === "resolver" ? "approved without comments to resolve" : role === "fixer" ? "tests passed without failures to fix" : "not used by this run";
@@ -123,6 +160,7 @@ function pendingHint(task, role) {
 }
 
 function modelForRole(task, role) {
+  if (role === "retro") return task.retro?.model ?? "";
   if (role === "planner") return task.managerModel || task.authorModel;
   if (role === "lead-reviewer") return task.reviewerModel;
   if (role === "peer-reviewer") return task.peerReviewerModel || task.authorModel;
@@ -132,6 +170,7 @@ function modelForRole(task, role) {
 }
 
 function taskLine(task) {
+  if (lookingBack(task)) return `Retrospective: ${task.retro.activity || "looking back on the run"}`;
   if (task.status === "queued") return "Queued: waiting for a free slot";
   if (task.status === "needs-input") return "Waiting for your answer";
   if (task.status === "running") {
@@ -262,13 +301,13 @@ export function agentsView(root) {
 
   function visibleTasks() {
     const all = [...state.tasks.values()];
-    const active = all.filter((task) => ACTIVE.includes(task.status)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    if (!prefs.finished) return active;
+    const live = all.filter(isLive).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (!prefs.finished) return live;
     const finished = all
-      .filter((task) => !ACTIVE.includes(task.status))
+      .filter((task) => !isLive(task))
       .sort((a, b) => (b.finishedAt ?? b.updatedAt).localeCompare(a.finishedAt ?? a.updatedAt))
       .slice(0, MAX_FINISHED);
-    return [...active, ...finished];
+    return [...live, ...finished];
   }
 
   /** Latest message between the manager and a task's agent (or the task itself when role is null). */
@@ -294,8 +333,10 @@ export function agentsView(root) {
     const running = tasks.filter((task) => task.status === "running" || task.status === "needs-input").length;
     const queued = tasks.filter((task) => task.status === "queued").length;
     const needsInput = tasks.filter((task) => task.status === "needs-input").length;
+    // A retrospective runs alongside the tasks, outside their slots; its agent counts as a sub-agent at work.
+    const retros = tasks.filter(retroRunning).length;
     const agents = tasks.filter((task) => ACTIVE.includes(task.status)).flatMap((task) => task.agents ?? []);
-    const working = agents.filter((agent) => agent.status === "working").length;
+    const working = agents.filter((agent) => agent.status === "working").length + retros;
     const waiting = agents.filter((agent) => agent.status === "idle").length;
     const capacity = state.settings?.maxConcurrency ?? 10;
     const online = Boolean(state.auth?.authenticated);
@@ -314,10 +355,10 @@ export function agentsView(root) {
       `${running} / ${capacity}`,
       running > capacity
         ? `limit lowered: running tasks finish first · ${queued} queued`
-        : `${queued} queued · ${needsInput} waiting for you`,
+        : `${queued} queued · ${needsInput} waiting for you${retros ? ` · ${retros} retrospective${retros === 1 ? "" : "s"}` : ""}`,
       needsInput ? "stat-attention" : "",
     );
-    setStat(statCards.agents, String(working), `${waiting} waiting for their turn · ${agents.length} in active tasks`);
+    setStat(statCards.agents, String(working), `${waiting} waiting for their turn · ${agents.length + retros} in active tasks`);
     setStat(statCards.messages, String(recent), latest ? `last: ${partyLabel(latest.from)} → ${partyLabel(latest.to)} ${relTime(latest.ts)}` : "no messages yet");
   }
 
@@ -350,6 +391,7 @@ export function agentsView(root) {
         task.approved,
         task.plan?.stages,
         (task.agents ?? []).map((agent) => [agent.role, agent.status, agent.model]),
+        task.retro?.status ?? null,
       ]),
     ]);
   }
@@ -359,7 +401,7 @@ export function agentsView(root) {
     const groups = [];
     let top = G.pad;
     for (const task of tasks) {
-      const roles = rolesForTask(task);
+      const roles = rolesOf(task);
       const height = roles.length * G.agentH + (roles.length - 1) * G.agentGap;
       groups.push({ task, roles, top, height });
       top += height + G.groupGap;
@@ -413,11 +455,11 @@ export function agentsView(root) {
       const taskY = group.top + (group.height - G.taskH) / 2;
       const taskMid = taskY + G.taskH / 2;
       const tid = safeId(task.id);
-      const st = statusInfo(task);
+      const st = taskStatus(task);
       edges.append(
         s("path", {
           id: `e-m-${tid}`,
-          class: `edge task-edge ${task.status === "running" || task.status === "needs-input" ? "live" : task.status === "queued" ? "queued" : "done"}`,
+          class: `edge task-edge ${task.status === "running" || task.status === "needs-input" || retroRunning(task) ? "live" : task.status === "queued" ? "queued" : "done"}`,
           d: curve(managerRight, managerMid, G.taskX, taskMid),
           "marker-end": "url(#arrow)",
         }),
@@ -506,7 +548,11 @@ export function agentsView(root) {
     return s(
       "g",
       { class: `node task-node st-${st.cls}`, transform: `translate(${G.taskX},${y})`, tabindex: 0, onclick: () => (location.hash = `#/tasks/${task.id}`) },
-      s("title", {}, `${task.id}: ${task.title}\n${KIND_LABELS[task.kind]} on ${task.repoName}\nClick to open the task`),
+      s(
+        "title",
+        {},
+        `${task.id}: ${task.title}\n${KIND_LABELS[task.kind]} on ${task.repoName}${lookingBack(task) ? `\n${statusInfo(task).label} · its retrospective agent is looking back on the run` : ""}\nClick to open the task`,
+      ),
       s("rect", { class: "node-box", width: G.taskW, height: G.taskH, rx: 12 }),
       s("rect", { class: "node-stripe", x: 0, y: 10, width: 4, height: G.taskH - 20, rx: 2 }),
       s("text", { class: "node-kicker", x: 18, y: 24 }, `${task.id} · ${KIND_LABELS[task.kind]}`),
@@ -523,7 +569,7 @@ export function agentsView(root) {
     const tooltip = s("title", {});
     const group = s(
       "g",
-      { class: `node agent-node st-${info.key}`, transform: `translate(${G.agentX},${y})`, tabindex: 0, onclick: () => (location.hash = `#/tasks/${task.id}`) },
+      { class: `node agent-node st-${info.key}`, transform: `translate(${G.agentX},${y})`, tabindex: 0, onclick: () => (location.hash = taskLink(task, role)) },
       tooltip,
       s("rect", { class: "node-box", width: G.agentW, height: G.agentH, rx: 12 }),
       s("circle", { class: `node-icon role-${role}`, cx: 28, cy: 26, r: 15 }),
@@ -538,9 +584,11 @@ export function agentsView(root) {
     const update = () => {
       const current = state.tasks.get(task.id) ?? task;
       const agent = (current.agents ?? []).find((candidate) => candidate.role === role);
+      const retro = role === "retro" ? current.retro : null;
       const key = agentState(current, role).key;
-      const doing =
-        key === "working"
+      const doing = retro
+        ? retroLine(retro)
+        : key === "working"
           ? `› ${agent?.lastActivity || agent?.assignment || "working"}`
           : key === "idle"
             ? `waiting · ${agent?.assignment ?? "next turn"}`
@@ -550,25 +598,30 @@ export function agentsView(root) {
       activity.textContent = clip(doing, 50);
       const comm = lastComm(task.id, role);
       message.textContent = clip(commLine(comm, role), 52);
-      const silentMs = agent?.updatedAt ? Date.now() - Date.parse(agent.updatedAt) : 0;
-      heartbeat.textContent = key === "working" && agent?.updatedAt ? `♥ ${relTime(agent.updatedAt)}` : "";
+      const lastSign = retro ? retro.heartbeatAt : agent?.updatedAt;
+      const silentMs = lastSign ? Date.now() - Date.parse(lastSign) : 0;
+      heartbeat.textContent = key === "working" && lastSign ? `♥ ${relTime(lastSign)}` : "";
       heartbeat.setAttribute("class", `node-heartbeat ${key === "working" && silentMs > STALE_MS ? "stale" : ""}`);
+      const model = retro?.model ?? agent?.model;
       tooltip.textContent = [
         `${ROLE_LABELS[role]} (${task.id}) - ${ROLE_DESCRIPTIONS[role]}`,
-        agent?.model ? `Model: ${agent.model}` : null,
-        agent?.branch
-          ? `Branch: ${agent.branch}`
-          : role === "executor"
-            ? "Own checkout pinned to the commit under test (runs commands, cannot edit files)"
-            : role === "planner"
-              ? "Read-only checkout at the base commit"
-              : role.endsWith("reviewer")
-                ? "Read-only worktree pinned to the reviewed commit"
-                : null,
+        model ? `Model: ${model}` : null,
+        retro
+          ? "Reads the hub's sanitized evidence of the run and a plain copy of the repository's files: no commands, no edits"
+          : agent?.branch
+            ? `Branch: ${agent.branch}`
+            : role === "executor"
+              ? "Own checkout pinned to the commit under test (runs commands, cannot edit files)"
+              : role === "planner"
+                ? "Read-only checkout at the base commit"
+                : role.endsWith("reviewer")
+                  ? "Read-only worktree pinned to the reviewed commit"
+                  : null,
+        retro ? `Retrospective: ${retroLine(retro).replace(/^› /, "")}` : null,
         agent?.assignment ? `Assignment: ${agent.assignment}` : null,
         agent?.lastActivity ? `Last activity: ${agent.lastActivity}` : null,
         comm ? `Last message (${partyLabel(comm.from)} → ${partyLabel(comm.to)}): ${comm.text}` : null,
-        "Click to open the task",
+        retro ? "Click to open the task's retrospective" : "Click to open the task",
       ]
         .filter(Boolean)
         .join("\n");
@@ -632,7 +685,7 @@ export function agentsView(root) {
         "div",
         { class: "pipes" },
         tasks.map((task) => {
-          const st = statusInfo(task);
+          const st = taskStatus(task);
           return h(
             "div",
             { class: `pipe-row st-${st.cls}` },
@@ -663,9 +716,46 @@ export function agentsView(root) {
                 : null,
               isCodeReviewTask(task) ? [h("span", { class: "pipe-arrow pipe-arrow-stage" }, "→"), reviewLane(task)] : null,
               task.stages.map((stage, index) => [h("span", { class: "pipe-arrow pipe-arrow-stage" }, index ? "⇒" : "→"), stageLane(task, stage)]),
+              task.retro ? [h("span", { class: "pipe-arrow pipe-arrow-stage" }, "⇒"), retroLane(task)] : null,
             ),
           );
         }),
+      ),
+    );
+  }
+
+  /** After the task: its retrospective agent looks back on the run, when you asked for it. */
+  function retroLane(task) {
+    const retro = task.retro;
+    const running = retro.status === "running";
+    const outcome = running
+      ? "looking back"
+      : retro.status === "done"
+        ? `${retro.proposals} proposal${retro.proposals === 1 ? "" : "s"}`
+        : retro.status === "failed"
+          ? "failed"
+          : "stopped";
+    return h(
+      "div",
+      { class: `pipe-lane retro-lane ${running ? "current" : ""} lane-${running ? "running" : retro.status === "done" ? "approved" : "pending"}` },
+      h("div", { class: "pipe-lane-head" }, h("a", { href: taskLink(task, "retro") }, "Retrospective"), h("span", { class: "muted small" }, outcome)),
+      h("div", { class: "pipe-steps" }, pipeStep(task, "retro")),
+      h(
+        "div",
+        { class: "pipe-loop" },
+        h(
+          "span",
+          { class: "muted small" },
+          running
+            ? "reads the sanitized evidence and the repository's files"
+            : retro.status === "done"
+              ? retro.undecided
+                ? `${retro.undecided} waiting for your triage`
+                : retro.proposals
+                  ? "all triaged"
+                  : "nothing worth changing"
+              : "run it again from the task page",
+        ),
       ),
     );
   }
@@ -769,17 +859,20 @@ export function agentsView(root) {
   function pipeStep(task, role) {
     const info = agentState(task, role);
     const agent = info.agent;
+    const retro = role === "retro" ? task.retro : null;
+    const model = retro?.model ?? agent?.model;
+    const doing = retro ? retro.activity : agent?.lastActivity || agent?.assignment;
     const comm = lastComm(task.id, role);
     return h(
       "div",
-      { class: `pipe-step st-${info.key}`, title: [ROLE_DESCRIPTIONS[role], agent?.model ? `Model: ${agent.model}` : null, comm ? `Last message: ${comm.text}` : null].filter(Boolean).join("\n") },
+      { class: `pipe-step st-${info.key}`, title: [ROLE_DESCRIPTIONS[role], model ? `Model: ${model}` : null, comm ? `Last message: ${comm.text}` : null].filter(Boolean).join("\n") },
       h("span", { class: `pipe-icon role-${role}` }, ROLE_ICONS[role]),
       h(
         "div",
         { class: "pipe-step-body" },
         h("div", { class: "pipe-role" }, ROLE_LABELS[role]),
         h("div", { class: "pipe-sub" }, info.label),
-        info.key === "working" ? h("div", { class: "pipe-act mono", title: agent?.lastActivity ?? "" }, clip(agent?.lastActivity || agent?.assignment, 34)) : null,
+        info.key === "working" ? h("div", { class: "pipe-act mono", title: doing ?? "" }, clip(doing, 34)) : null,
       ),
     );
   }
@@ -788,7 +881,7 @@ export function agentsView(root) {
 
   function renderRoster(tasks) {
     const rows = ROLE_ORDER.map((role) => {
-      const entries = tasks.filter((task) => rolesForTask(task).includes(role)).map((task) => ({ task, info: agentState(task, role) }));
+      const entries = tasks.filter((task) => rolesOf(task).includes(role)).map((task) => ({ task, info: agentState(task, role) }));
       return { role, entries };
     }).filter((row) => row.entries.length);
     if (!rows.length) {
@@ -821,15 +914,16 @@ export function agentsView(root) {
                   h(
                     "div",
                     { class: "roster-tasks" },
-                    entries.map(({ task, info }) =>
-                      h(
+                    entries.map(({ task, info }) => {
+                      const doing = role === "retro" ? task.retro?.activity : info.agent?.assignment;
+                      return h(
                         "a",
-                        { class: `roster-task st-${info.key}`, href: `#/tasks/${task.id}`, title: `${task.title}\n${info.agent?.assignment ?? info.label}` },
+                        { class: `roster-task st-${info.key}`, href: taskLink(task, role), title: `${task.title}\n${doing ?? info.label}` },
                         h("span", { class: "mono" }, task.id),
                         " ",
-                        info.key === "working" ? clip(info.agent?.assignment ?? "working", 38) : info.label.toLowerCase(),
-                      ),
-                    ),
+                        info.key === "working" ? clip(doing ?? "working", 38) : info.label.toLowerCase(),
+                      );
+                    }),
                   ),
                 ),
               ),
@@ -924,7 +1018,13 @@ export function agentsView(root) {
             h("span", { class: "legend-item" }, h("span", { class: "legend-dot k-verdict" }), "review verdict"),
             h("span", { class: "legend-item" }, "♥ last sign of life · ↓ last instruction · ↑ last report"),
           ]
-        : [h("span", { class: "legend-item" }, "Each stage: author → reviewer ↺ comment resolver, round by round until the reviewer approves.")],
+        : [
+            h(
+              "span",
+              { class: "legend-item" },
+              "Each stage: author → reviewer ↺ comment resolver, round by round until the reviewer approves. A retrospective, when you ask for one, looks back on the finished task.",
+            ),
+          ],
     );
     renderRoster(tasks);
     renderFeedFilter();

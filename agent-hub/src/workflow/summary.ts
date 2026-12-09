@@ -8,6 +8,7 @@ import type {
   StageStatus,
   Task,
   TaskKind,
+  TaskRetro,
   TaskStatus,
   TestRunInfo,
   TestStatus,
@@ -71,6 +72,12 @@ export interface TaskSummary {
   needsInput: boolean;
   /** A change request the user queued while the task runs (the start of its text). */
   queuedRequest?: { text: string; queuedAt: string; updatedAt: string };
+  /** The task's retrospective (the Agents page shows its agent at work). */
+  retro?: Pick<TaskRetro, "status" | "model" | "activity" | "heartbeatAt" | "startedAt" | "finishedAt" | "toolCalls" | "error"> & {
+    proposals: number;
+    /** Proposals the user has not decided on yet. */
+    undecided: number;
+  };
   error?: string;
   stages: Array<{
     kind: StageKind;
@@ -86,6 +93,8 @@ export interface TaskSummary {
 }
 
 export function summarizeTask(task: Task): TaskSummary {
+  // A record loaded by Data sync is checked by summarizing it: a malformed retrospective must not make it fail.
+  const retro = task.retro && Array.isArray(task.retro.candidates) ? task.retro : undefined;
   return {
     id: task.id,
     title: task.title,
@@ -163,6 +172,22 @@ export function summarizeTask(task: Task): TaskSummary {
     needsInput: Boolean(task.pendingInput),
     ...(task.queuedRequest
       ? { queuedRequest: { text: truncate(task.queuedRequest.text, 300), queuedAt: task.queuedRequest.queuedAt, updatedAt: task.queuedRequest.updatedAt } }
+      : {}),
+    ...(retro
+      ? {
+          retro: {
+            status: retro.status,
+            model: retro.model,
+            ...(retro.activity ? { activity: retro.activity } : {}),
+            ...(retro.heartbeatAt ? { heartbeatAt: retro.heartbeatAt } : {}),
+            startedAt: retro.startedAt,
+            ...(retro.finishedAt ? { finishedAt: retro.finishedAt } : {}),
+            toolCalls: retro.toolCalls,
+            ...(typeof retro.error === "string" && retro.error ? { error: truncate(retro.error, 300) } : {}),
+            proposals: retro.candidates.length,
+            undecided: retro.candidates.filter((candidate) => !candidate?.decision).length,
+          },
+        }
       : {}),
     error: task.error,
     stages: task.stages.map((stage) => ({

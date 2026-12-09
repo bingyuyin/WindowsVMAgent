@@ -15,7 +15,8 @@ Adapted for Copilot Agent Hub from the idea behind the `retro` skill in mattpoco
 - **The evidence bundle in your prompt.** The hub computed it from the task's record and timeline: numbers per stage and per agent, review comments, test results, warnings and errors with their event numbers, and short excerpts with secrets and personal data redacted. It is everything you know about the run. A gap the hub lists is a gap: do not guess what it held, and do not look for raw logs or session files.
 - **The repository, read-only, at the commit the task started from**: its instruction files, agent profiles, skills, prompt files, CI pipelines and documented build and test entry points.
 - **The hub's own skills and agent prompts**, for proposals to the hub.
-- **A routing map, when the repository has one** - a retro skill such as `.github/skills/agent-retro/SKILL.md`, read by path. It says which of the repository's files fixes which kind of finding; read it before anything else and follow it.
+
+The repository needs nothing for a retrospective - no retro skill, map or other setup of its own. Work with whatever it has, even none: what it lacks, and every change it needs, is a proposal. You only suggest; the user decides what to change.
 
 ## What to look for
 
