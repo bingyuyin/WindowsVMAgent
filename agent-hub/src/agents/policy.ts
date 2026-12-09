@@ -330,9 +330,12 @@ const MAX_APPROVAL_DIFF = 20_000;
  * What a live chat's agent may do. Reading the workspace and read-only commands in it need nobody's approval. In an
  * "ask" chat, the user approves each file change in the workspace and each command that can change something (or
  * allows all of them for the chat; commands that push, discard changes, install machine-wide or use files outside
- * the workspace are always asked), and each read outside the workspace. A read-only chat changes nothing.
+ * the workspace are always asked), and each read outside the workspace. A read-only chat changes nothing. In a chat
+ * that allows everything, nothing waits for the user.
  */
 export function evaluateChatPermission(request: ChatPermissionRequest, context: ChatPolicyContext): ChatPermission {
+  // Persistent memory stays off even then.
+  if (context.access === "allow-all" && request.kind !== "memory") return CHAT_APPROVE;
   try {
     return chatPermission(request, context);
   } catch (error) {

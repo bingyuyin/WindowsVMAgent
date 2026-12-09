@@ -103,6 +103,12 @@ const DEFAULT_IDLE_MS = 30 * 60_000;
 const STOP_GRACE_MS = 5000;
 const RUNTIME_CALL_MS = 10_000;
 const DENIED = "The user denied this. Do not try to do it another way: ask the user how they want to proceed.";
+/** What the conversation says when the user changes the chat's access. */
+const ACCESS_CHANGED: Record<ChatAccess, string> = {
+  ask: "The agent asks before changes now.",
+  "read-only": "This chat is read-only now.",
+  "allow-all": "Everything is allowed now: the agent no longer asks before it changes files or runs commands.",
+};
 
 interface OpenSession {
   session: ChatSession;
@@ -141,6 +147,8 @@ export class ChatService {
   private readonly notes = new Map<string, string[]>();
   /** Turn counter per chat, so that a late timer never ends a newer turn. */
   private readonly turns = new Map<string, number>();
+  /** The turn the user stopped, per chat: nothing its agent asks for afterwards goes ahead. */
+  private readonly stopped = new Map<string, number>();
   /** Each chat's task material as written to its folder. */
   private readonly prepared = new Map<string, PreparedTask>();
   /** The turn whose message went to the runtime, per chat: until then, Stop has nothing to abort. */
@@ -267,8 +275,14 @@ export class ChatService {
     if (title) chat.title = title;
     if (access && access !== chat.access) {
       chat.access = access;
-      this.addItem(chat, { kind: "info", text: access === "read-only" ? "This chat is read-only now." : "The agent asks before changes now." });
+      this.addItem(chat, { kind: "info", text: ACCESS_CHANGED[access] });
       if (chat.items.some((item) => item.kind === "user")) this.note(id, `The user changed this chat's access. ${accessRules(chat)}`);
+      // Requests waiting for the user are allowed along with everything else.
+      if (access === "allow-all") {
+        const waiting = chat.items.filter((item) => item.approval?.status === "pending");
+        for (const item of waiting) this.resolveApproval(chat, item, "allowed");
+        if (waiting.length && chat.status === "running") chat.activity = "Working…";
+      }
     }
     if (allowed) chat.allowed = { ...chat.allowed, ...allowed };
     if (task !== undefined && task?.id !== chat.task?.id) {
@@ -313,6 +327,7 @@ export class ChatService {
     const chat = this.get(id);
     if (chat.status !== "running") return summarize(chat);
     const turn = this.turns.get(id);
+    if (turn !== undefined) this.stopped.set(id, turn);
     const open = this.sessions.get(id);
     // Before the message went to the runtime (its session opens, or the task's material is prepared) there is nothing
     // to abort: the turn ends now, and the message is not sent.
@@ -369,6 +384,7 @@ export class ChatService {
     this.recap.delete(id);
     this.notes.delete(id);
     this.turns.delete(id);
+    this.stopped.delete(id);
     this.prepared.delete(id);
     this.sent.delete(id);
     // A runtime that does not answer must not keep the chat alive.
@@ -683,6 +699,9 @@ export class ChatService {
   private onPermission(chatId: string, request: ChatPermissionRequest): Promise<ChatDecision> {
     const chat = this.chats.get(chatId);
     if (!chat) return Promise.resolve({ kind: "reject", feedback: "The chat was deleted." });
+    // After Stop, nothing goes ahead, whatever the chat allows (the runtime may still ask while it ends the turn).
+    const stopped = this.stopped.get(chatId);
+    if (stopped !== undefined && stopped === this.turns.get(chatId)) return Promise.resolve({ kind: "reject", feedback: "The user stopped the answer." });
     const verdict = evaluateChatPermission(request, {
       access: chat.access,
       workingDirectory: chat.workspace,
@@ -844,9 +863,14 @@ export function chatSystemPrompt(chat: Pick<Chat, "workspace" | "repoId" | "repo
 }
 
 function accessRules(chat: Pick<Chat, "access">): string {
-  return chat.access === "read-only"
-    ? "This chat is read-only: read files and run read-only commands (viewing and searching files, read-only git), but do not change files or run commands that change something. Show changes and commands in your answer for the user to apply."
-    : "Reading files in the working directory needs no approval. The user approves each file change and each command that can change something (or allows all edits or commands for the chat), and each read outside the working directory. When the user denies an action, do not try to do it another way: ask what they want instead.";
+  switch (chat.access) {
+    case "read-only":
+      return "This chat is read-only: read files and run read-only commands (viewing and searching files, read-only git), but do not change files or run commands that change something. Show changes and commands in your answer for the user to apply.";
+    case "allow-all":
+      return "The user allows everything in this chat: you change files and run commands without waiting for approval, so nobody checks an action before it runs. Keep to what the user asked for, prefer steps that can be undone, and say what you changed and ran.";
+    default:
+      return "Reading files in the working directory needs no approval. The user approves each file change and each command that can change something (or allows all edits or commands for the chat), and each read outside the working directory. When the user denies an action, do not try to do it another way: ask what they want instead.";
+  }
 }
 
 /** The message with the conversation so far, for a new session that replaced a lost one. */

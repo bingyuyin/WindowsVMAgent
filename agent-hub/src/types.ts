@@ -797,9 +797,12 @@ export interface Todo {
   syncId?: string;
 }
 
-/** "ask": the agent asks the user before each file change or command that can change something; "read-only": it cannot change anything. */
-export type ChatAccess = "ask" | "read-only";
-export const CHAT_ACCESS: readonly ChatAccess[] = ["ask", "read-only"];
+/**
+ * "ask": the agent asks the user before each file change or command that can change something; "read-only": it cannot
+ * change anything; "allow-all": it never asks - the user allowed everything it does.
+ */
+export type ChatAccess = "ask" | "read-only" | "allow-all";
+export const CHAT_ACCESS: readonly ChatAccess[] = ["ask", "read-only", "allow-all"];
 
 /** Something the chat's agent wants to do that waits for the user's decision. */
 export interface ChatApproval {

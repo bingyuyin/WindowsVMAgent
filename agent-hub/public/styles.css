@@ -3806,6 +3806,9 @@ details > summary {
 .chat-task-missing {
   color: var(--warning);
 }
+.chat-access-warning {
+  color: var(--warning);
+}
 /* ---- task picker (a searchable list of the hub's tasks) ---------------------------------- */
 .task-picker {
   position: relative;

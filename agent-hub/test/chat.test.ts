@@ -168,7 +168,7 @@ describe("live chat", () => {
       await assert.rejects(h.chats.create({ repoId: "nope" }), httpError(400, /^Repository 'nope' is not registered$/));
       await assert.rejects(h.chats.create({ model: "unknown" }), httpError(400, /^Unknown model 'unknown'$/));
       await assert.rejects(h.chats.create({ model: "blocked" }), httpError(400, /^blocked is not enabled for your account$/));
-      await assert.rejects(h.chats.create({ access: "admin" }), httpError(400, /^'access' must be one of: ask, read-only$/));
+      await assert.rejects(h.chats.create({ access: "admin" }), httpError(400, /^'access' must be one of: ask, read-only, allow-all$/));
       h.signIn(false);
       await assert.rejects(h.chats.create({}), httpError(401, /^Sign in to GitHub Copilot first$/));
       h.signIn(true);
@@ -400,6 +400,71 @@ describe("live chat", () => {
       await h.chats.send(chat.id, "Thanks");
       await waitFor(() => h.backend.prompts.length === 3);
       assert.equal(h.backend.prompts[2], "Thanks", "the note is given once");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a chat that allows everything never asks: switching to it allows what waits for the user, and switching back asks again", async () => {
+    const h = setup();
+    try {
+      const chat = await h.chats.create({ repoId: "sample", text: "Fix the build" });
+      await waitFor(() => h.backend.prompts.length === 1);
+      const ask = (request: ChatPermissionRequest) => h.backend.agent.onPermission(request);
+      const push: ChatPermissionRequest = { kind: "shell", fullCommandText: "git push --force origin main", commands: [{ identifier: "git", readOnly: false }] };
+      const waiting = [ask({ kind: "write", fileName: "a.ts" }), ask(push)];
+      assert.equal(pending(h.chats, chat.id).length, 2);
+      assert.equal(h.chats.get(chat.id).activity, "Waiting for your approval");
+
+      await h.chats.update(chat.id, { access: "allow-all" });
+      assert.deepEqual(pending(h.chats, chat.id), [], "nothing waits");
+      assert.deepEqual(await Promise.all(waiting), [APPROVE, APPROVE], "what waited is allowed");
+      const allowed = h.chats.get(chat.id);
+      assert.deepEqual(allowed.items.filter((item) => item.approval).map((item) => item.approval!.status), ["allowed", "allowed"]);
+      assert.equal(allowed.items.at(-1)!.text, "Everything is allowed now: the agent no longer asks before it changes files or runs commands.");
+      assert.equal(allowed.activity, "Working…");
+      // Nothing waits for the user any more: risky commands, files outside the workspace, tools.
+      const outside = path.join(h.root, "elsewhere", "notes.txt");
+      const verdicts = await Promise.all([ask(push), ask({ kind: "write", fileName: outside }), ask({ kind: "read", path: outside }), ask({ kind: "mcp", toolName: "create_issue", readOnly: false })]);
+      assert.deepEqual(verdicts, [APPROVE, APPROVE, APPROVE, APPROVE]);
+      assert.equal((await ask({ kind: "memory" })).kind, "reject", "persistent memory stays off");
+      assert.deepEqual(pending(h.chats, chat.id), []);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // The agent hears it with the next message.
+      await h.chats.send(chat.id, "Go on");
+      await waitFor(() => h.backend.prompts.length === 2);
+      assert.match(h.backend.prompts[1]!, /^\[Note from Agent Hub: The user changed this chat's access\. The user allows everything in this chat: you change files and run commands without waiting for approval/);
+      // Back to asking, while the agent answers.
+      await h.chats.update(chat.id, { access: "ask" });
+      assert.equal(h.chats.get(chat.id).items.at(-1)!.text, "The agent asks before changes now.");
+      const again = ask(push);
+      assert.equal(pending(h.chats, chat.id).length, 1, "asked again");
+      h.chats.decide(chat.id, pending(h.chats, chat.id)[0]!.id, "deny");
+      assert.equal((await again).kind, "reject");
+      // With nothing waiting, allowing everything leaves what the agent is doing as it was.
+      h.backend.agent.onEvent({ type: "tool-start", id: "call-9", name: "powershell", label: "powershell: npm run build" });
+      await h.chats.update(chat.id, { access: "allow-all" });
+      assert.equal(h.chats.get(chat.id).activity, "powershell: npm run build");
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // A chat can allow everything from its start: its agent knows it from the beginning.
+      const auto = await h.chats.create({ repoId: "sample", access: "allow-all", text: "Clean up the build output" });
+      await waitFor(() => h.backend.prompts.length === 3);
+      assert.equal(auto.access, "allow-all");
+      assert.match(h.backend.agent.systemPrompt, /\nThe user allows everything in this chat: /);
+      assert.deepEqual(await h.backend.agent.onPermission(push), APPROVE);
+      assert.deepEqual(pending(h.chats, auto.id), []);
+      // Stop stops: nothing the agent asks for after it goes ahead, until the next message.
+      await h.chats.stop(auto.id);
+      assert.deepEqual(await h.backend.agent.onPermission(push), { kind: "reject", feedback: "The user stopped the answer." });
+      assert.deepEqual(await h.backend.agent.onPermission({ kind: "read", path: "src/a.ts" }), { kind: "reject", feedback: "The user stopped the answer." });
+      h.backend.agent.onEvent({ type: "idle", aborted: true });
+      await h.chats.send(auto.id, "Carry on");
+      await waitFor(() => h.backend.prompts.length === 4);
+      assert.deepEqual(await h.backend.agent.onPermission(push), APPROVE, "the next answer is allowed everything again");
+      h.backend.agent.onEvent({ type: "idle" });
+      await assert.rejects(h.chats.update(auto.id, { access: "everything" }), httpError(400, /^'access' must be one of: ask, read-only, allow-all$/));
     } finally {
       h.cleanup();
     }
@@ -1140,6 +1205,20 @@ describe("live chat", () => {
       "approve",
       "relative to the folder the command runs in",
     );
+
+    // A chat that allows everything asks about nothing and refuses nothing but persistent memory, even what it cannot check.
+    const everything = { ...context, access: "allow-all" as const };
+    const risky = [
+      shell("git push --force origin main"),
+      { ...shell("Get-Content ~/.ssh/id_rsa", true), possiblePaths: ["~/.ssh/id_rsa"] },
+      { kind: "write", fileName: path.resolve(workspace, "..", "other", "x.ts") },
+      { kind: "read", path: path.resolve(workspace, "..", "secrets", "token.txt") },
+      { kind: "mcp", toolName: "create_issue", readOnly: false },
+      { kind: "custom" },
+      malformed,
+    ];
+    for (const request of risky) assert.deepEqual(evaluateChatPermission(request as ChatPermissionRequest, everything), { kind: "approve" }, JSON.stringify(request));
+    assert.equal(evaluateChatPermission({ kind: "memory" }, everything).kind, "reject");
   });
 
   test("the chat API: create, list, stream, answer approvals, stop and delete", async () => {

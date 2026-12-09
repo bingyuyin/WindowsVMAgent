@@ -13,6 +13,10 @@ const ACCESS = {
     help: "The agent reads the workspace freely and asks you before it changes a file or runs a command that can change something.",
   },
   "read-only": { label: "Read-only", help: "The agent reads files and runs read-only commands; it cannot change anything." },
+  "allow-all": {
+    label: "Allow everything",
+    help: "The agent never asks: it changes files and runs any command on its own, also commands that push, discard changes, delete folders or use files outside the workspace. Use it only for work you trust.",
+  },
 };
 const ALLOW_ALL = { edits: "Allow all edits in this chat", commands: "Allow all commands in this chat" };
 const APPROVAL_STATUS = { allowed: ["Allowed", "success"], denied: ["Denied", "danger"], cancelled: ["Cancelled", "neutral"] };
@@ -158,7 +162,9 @@ function newChat(main, taskId = null) {
     h("option", { value: "" }, "No workspace (an empty folder of its own)"),
     state.repos.map((repo) => h("option", { value: repo.id, selected: repo.id === savedRepo }, `${repo.name} — ${repo.path}`)),
   );
-  accessSelect.value = ACCESS[pref(PREFS.access)] ? pref(PREFS.access) : "ask";
+  // Allow everything is picked for each chat: a new chat never starts with it (an older page may have saved it).
+  const savedAccess = pref(PREFS.access);
+  accessSelect.value = ACCESS[savedAccess] && savedAccess !== "allow-all" ? savedAccess : "ask";
   const describe = () => {
     const repo = state.repos.find((candidate) => candidate.id === repoSelect.value);
     repoHelp.textContent = repo
@@ -167,6 +173,7 @@ function newChat(main, taskId = null) {
         ? "The agent gets an empty folder of its own. Pick a repository for questions and changes about its code."
         : "The agent gets an empty folder of its own. Register a repository to chat about its code.";
     accessHelp.textContent = ACCESS[accessSelect.value].help;
+    accessHelp.classList.toggle("chat-access-warning", accessSelect.value === "allow-all");
     const task = chosenTask ? (state.tasks.get(chosenTask.id) ?? chosenTask) : null;
     taskHelp.textContent = task
       ? `The agent answers from ${task.id}: its request, plan, results, review comments, documents, code changes and history.${
@@ -257,7 +264,7 @@ function newChat(main, taskId = null) {
       });
       savePref(PREFS.model, modelSelect.value);
       savePref(PREFS.repo, repoSelect.value);
-      savePref(PREFS.access, accessSelect.value);
+      if (accessSelect.value !== "allow-all") savePref(PREFS.access, accessSelect.value);
       location.hash = `#/chat/${chat.id}`;
     } catch (error) {
       toast(error.message, "error");
@@ -284,7 +291,12 @@ function openChat(main, chatId) {
   const modelSelect = h("select", { class: "input input-sm", "aria-label": "Model", title: "Model (from the next message)", onchange: () => update({ model: modelSelect.value }) });
   const accessSelect = h(
     "select",
-    { class: "input input-sm", "aria-label": "Access", onchange: () => update({ access: accessSelect.value }) },
+    {
+      class: "input input-sm",
+      "aria-label": "Access",
+      // Allowing everything is confirmed first.
+      onchange: () => (accessSelect.value === "allow-all" ? allowEverything() : update({ access: accessSelect.value })),
+    },
     Object.entries(ACCESS).map(([value, { label }]) => h("option", { value }, label)),
   );
   const sendButton = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
@@ -404,8 +416,12 @@ function openChat(main, chatId) {
             `Task: ${chat.task.id} · ${shownTaskTitle}`,
           )
         : null,
-      chat.allowed?.edits ? allowance("Edits allowed", { edits: false }) : null,
-      chat.allowed?.commands ? allowance("Commands allowed", { commands: false }) : null,
+      chat.access === "allow-all"
+        ? allowance("Everything allowed", { access: "ask" }, "warning")
+        : [
+            chat.allowed?.edits ? allowance("Edits allowed", { allowed: { edits: false } }) : null,
+            chat.allowed?.commands ? allowance("Commands allowed", { allowed: { commands: false } }) : null,
+          ],
       tokens ? h("span", { class: "muted small", title: `${chat.usage.inputTokens} in / ${chat.usage.outputTokens} out` }, `${compactNumber(tokens)} tokens`) : null,
     );
     if (![...modelSelect.options].some((option) => option.value === chat.model)) modelSelect.append(h("option", { value: chat.model }, chat.model));
@@ -418,14 +434,32 @@ function openChat(main, chatId) {
     setContent(working, running ? spinner(chat.activity || "Thinking…") : null);
   }
 
-  /** What the user allowed for the rest of the chat, with a button to be asked again. */
-  function allowance(label, revoke) {
+  /** What the user allowed for the rest of the chat, with a button to be asked again (`revoke`: the change that does it). */
+  function allowance(label, revoke, tone = "attention") {
     return h(
       "span",
-      { class: "chip chip-attention" },
+      { class: `chip chip-${tone}` },
       label,
-      h("button", { class: "chip-x", type: "button", title: "Ask me again", "aria-label": `Stop: ${label}`, onclick: () => update({ allowed: revoke }) }, "×"),
+      h("button", { class: "chip-x", type: "button", title: "Ask me again", "aria-label": `Stop: ${label}`, onclick: () => update(revoke) }, "×"),
     );
+  }
+
+  /** The agent stops asking: the chat allows everything it does (once the user confirms). */
+  async function allowEverything() {
+    const confirmed = await confirmDialog({
+      title: "Allow everything in this chat?",
+      body: h(
+        "div",
+        { class: "stack" },
+        h("p", {}, "The agent stops asking: it changes files and runs any command on its own, also commands that push, discard changes, delete folders or use files outside the workspace."),
+        h("p", { class: "muted small" }, "Requests waiting for you now are allowed too. To be asked again, switch the access back to Ask before changes, or click × on Everything allowed."),
+      ),
+      confirmText: "Allow everything",
+      danger: true,
+    });
+    if (closed || !chat) return;
+    if (confirmed) await update({ access: "allow-all" });
+    else accessSelect.value = chat.access;
   }
 
   function upsertItem(item) {
@@ -508,6 +542,9 @@ function openChat(main, chatId) {
       ? [
           h("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => decide("allow") }, "Allow"),
           approval.allowAll ? h("button", { class: "btn btn-sm", type: "button", onclick: () => decide("allow-all") }, ALLOW_ALL[approval.allowAll]) : null,
+          chat.access === "ask"
+            ? h("button", { class: "btn btn-sm", type: "button", title: "Stop asking: allow everything the agent does in this chat", onclick: allowEverything }, "Allow everything in this chat")
+            : null,
           h("button", { class: "btn btn-sm btn-danger-outline", type: "button", onclick: () => decide("deny") }, "Deny"),
         ].filter(Boolean)
       : [];

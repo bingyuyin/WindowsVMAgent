@@ -230,7 +230,8 @@ repository's code or about one of your tasks, to have the agent explain, find or
 to think something through.
 
 - **New chat**: pick the **model** (any model your account has enabled), a **workspace** and the
-  **access**, then send the first message. The page remembers your choices for the next chat.
+  **access**, then send the first message. The page remembers your choices for the next chat, except
+  **Allow everything**, which you pick for each chat.
   - **Workspace** is optional, because the Copilot runtime does not need one.
     - Pick one of your registered repositories and the agent works in its folder. That is your own
       checkout, not a copy, unlike tasks, which work in worktrees.
@@ -242,6 +243,10 @@ to think something through.
       read outside the workspace.
     - **Read-only**: the agent changes nothing. Edits and such commands are refused, so it shows the
       change for you to apply instead.
+    - **Allow everything**: the agent never asks. It changes files and runs any command on its own, also
+      commands that push, discard changes, delete folders or use files outside the workspace, and it may
+      write outside the workspace. Use it only for work you trust; the agent is still told not to commit,
+      push or switch branches unless you ask it to.
 
     A chat without a workspace may change its own folder freely.
   - **Task context** (optional): pick one of the hub's tasks for the agent to answer from (see below).
@@ -265,25 +270,31 @@ to think something through.
     the same if the task is deleted. An answer in progress keeps the material it was given until it ends.
 - **Approvals** appear in the conversation as cards: the file and its diff, or the command, with what the
   agent says it is for.
-  - Choose **Allow**, **Deny** (the agent is told not to try another way), or **Allow all edits** (or
-    **commands**) **in this chat**.
-  - Some commands are always asked, even after you allowed all commands: those that push, discard
-    changes (`reset --hard`, `checkout`, `restore`, `clean`), rewrite history, delete folders recursively
-    (`rimraf` and .NET's `Delete(…, $true)` too), install tools machine-wide, run an encoded PowerShell
-    command or use files outside the workspace (even if they only read them). The hub recognizes them also
-    when their output is assigned, they run inside another command or through a shell or runner
-    (`cmd /c`, `& $env:ComSpec /c`, `powershell -Command`, `bash -c`, `npx`, `xargs`, `find -exec`,
-    `git submodule foreach`), and it asks about a line too long or complex to follow. It cannot see
-    inside a script the agent writes and runs, though, so allow all commands only when you trust what the
-    chat is doing.
-  - Chips in the chat's header show what you allowed; **×** takes it back. The **Chat** link in the top
-    bar counts the chats that are waiting for your approval.
+  - Choose **Allow**, **Deny** (the agent is told not to try another way), **Allow all edits** (or
+    **commands**) **in this chat**, or **Allow everything in this chat**: after you confirm, the chat's
+    access becomes *Allow everything*, the requests waiting for you are allowed and nothing is asked any
+    more.
+  - Some commands are always asked, even after you allowed all commands (unless the chat allows
+    everything): those that push, discard changes (`reset --hard`, `checkout`, `restore`, `clean`),
+    rewrite history, delete folders recursively (`rimraf` and .NET's `Delete(…, $true)` too), install
+    tools machine-wide, run an encoded PowerShell command or use files outside the workspace (even if
+    they only read them). The hub recognizes them also when their output is assigned, they run inside
+    another command or through a shell or runner (`cmd /c`, `& $env:ComSpec /c`, `powershell -Command`,
+    `bash -c`, `npx`, `xargs`, `find -exec`, `git submodule foreach`), and it asks about a line too long
+    or complex to follow. It cannot see inside a script the agent writes and runs, though, so allow all
+    commands only when you trust what the chat is doing.
+  - Chips in the chat's header show what you allowed (*Everything allowed* when the chat allows
+    everything); **×** takes it back. The **Chat** link in the top bar counts the chats that are waiting
+    for your approval.
 - **While the agent answers**, its reply streams in as Markdown, and each tool call shows as it runs:
   files read, searches, commands. **Stop** ends the answer and denies pending approvals; what the agent
-  wrote so far stays. A message stopped before it reached the agent (while its session opens or the task's
+  wrote so far stays, and nothing the agent asks for after Stop goes ahead, even in a chat that allows
+  everything. A message stopped before it reached the agent (while its session opens or the task's
   material is prepared) is not sent.
-- **Model, access and task context** can change at any time; the change applies from the next message,
-  and the agent is told about a new access or a removed task.
+- **Model, access and task context** can change at any time. A new model or task applies from the next
+  message; a new access applies at once, also to the answer in progress (switching to Allow everything
+  allows the requests waiting for you too). The agent is told about a new access or a removed task with
+  its next message.
 - **Rename** or **Delete** a chat. Deleting it removes its Copilot session and its own folder (a folder
   still in use, for example by a terminal, goes at the next start); a repository's files are left as
   they are.
@@ -779,10 +790,13 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
     deletes, machine-wide installs and commands that use files outside the workspace are asked each time
     anyway.
   - Writes outside the workspace are refused. Read-only chats change nothing.
+  - A chat whose access is **Allow everything** asks nothing and refuses nothing (except the runtime's
+    persistent memory, which is off in all chats): none of the above applies to it.
 - **Command lines are read the way the shell reads them** (PowerShell on Windows, sh elsewhere), for the
   task agents' rules as well as for chats, and also as plain text split at separators. A command counts
   when either reading finds it, so comments, here-strings, escapes, line continuations and commands chained
-  with `;`, `|`, `&&` or `&` don't hide one. A request the hub can't check is refused.
+  with `;`, `|`, `&&` or `&` don't hide one. A request the hub can't check is refused (except in a chat
+  that allows everything, where it goes ahead like everything else).
 - These are guardrails enforced through the SDK permission callback, **not a sandbox**: author agents
   and the test executor run build/test commands on your machine with your user account. Only register
   repositories you are comfortable letting an agent work on.
@@ -912,7 +926,7 @@ test output. Use a private repository.
 | `GET /api/tasks/:id/review/publish` · `POST /api/tasks/:id/review/publish` | Code review: whether and where it can be published (and pending changes) / publish it or its updates |
 | `GET /api/tasks/:id/review/markdown` | Code review as Markdown |
 | `GET /api/agents/overview?taskId=&limit=` | Manager state and its recent messages with sub-agents |
-| `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask` or `read-only`, optional `taskId`: the task to answer from, `text`: the first message); change its `title`, `model`, `access`, `allowed` (`{ edits, commands }`) or `taskId` (`null` for none); delete it |
+| `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask`, `read-only` or `allow-all`, optional `taskId`: the task to answer from, `text`: the first message); change its `title`, `model`, `access` (`allow-all` also allows the requests waiting for the user), `allowed` (`{ edits, commands }`) or `taskId` (`null` for none); delete it |
 | `POST /api/chats/:id/messages` · `POST /api/chats/:id/stop` | Send a message (`text`; `409` while the agent answers) / stop the answer |
 | `POST /api/chats/:id/approvals/:itemId` | Answer the agent's request (`decision`: `allow`, `allow-all` or `deny`) |
 | `GET /api/chats/:id/stream` | Server-Sent Events of a chat: the chat with the text streamed so far, then its changes and the answer as it streams |
