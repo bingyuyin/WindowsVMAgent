@@ -344,6 +344,7 @@ export function agentsView(root) {
       Boolean(state.auth?.authenticated),
       tasks.map((task) => [
         task.id,
+        task.title,
         task.status,
         task.kind,
         task.approved,
@@ -842,8 +843,9 @@ export function agentsView(root) {
   function renderFeedFilter() {
     const ids = new Map();
     for (const task of visibleTasks()) ids.set(task.id, task.title);
-    for (const entry of state.comm) if (!ids.has(entry.taskId)) ids.set(entry.taskId, entry.taskTitle);
-    const signature = JSON.stringify([...ids.keys(), prefs.feedTask]);
+    // A task's title as it is now (the user may have renamed it since the message).
+    for (const entry of state.comm) if (!ids.has(entry.taskId)) ids.set(entry.taskId, state.tasks.get(entry.taskId)?.title ?? entry.taskTitle);
+    const signature = JSON.stringify([...ids, prefs.feedTask]);
     if (feedFilter.dataset.signature === signature) return;
     feedFilter.dataset.signature = signature;
     setContent(

@@ -206,6 +206,8 @@ export function createApiRouter(deps: ApiDeps): Router {
     return { task, events: await store.readEvents(task.id, { limit: 1500 }) };
   });
 
+  router.patch("/api/tasks/:id", ({ params, body }) => runner.rename(params.id!, body.title));
+
   router.post("/api/tasks/:id/cancel", ({ params }) => runner.cancel(params.id!));
 
   router.post("/api/tasks/:id/retry", ({ params, body }) => {

@@ -891,6 +891,7 @@ export type ChatSummary = Omit<Chat, "items" | "taskDelivered"> & { messages: nu
 
 export interface Task {
   id: string;
+  /** The user's title, or one taken from the request; the user can rename the task at any time. */
   title: string;
   description: string;
   kind: TaskKind;

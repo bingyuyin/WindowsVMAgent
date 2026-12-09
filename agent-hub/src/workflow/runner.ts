@@ -156,6 +156,8 @@ const DEFAULT_REVIEW_FOCUS =
   "Review the change for correctness, security, error handling, performance, tests and maintainability, and give the author actionable comments.";
 const SHA = /^[0-9a-f]{7,40}$/i;
 const MAX_AUTO_RESUMES = 3;
+/** The longest task title: a longer one is shortened when the task is created, and refused when the task is renamed. */
+const MAX_TITLE = 100;
 /** Heartbeats are frequent (streaming, tool output); publish them to the UI at most this often per task. */
 const HEARTBEAT_PUBLISH_MS = 30_000;
 
@@ -306,7 +308,7 @@ export class TaskRunner {
     }
 
     const now = nowIso();
-    const title = truncate((input.title ?? "").trim() || suggestedTitle || firstLine(description), 100);
+    const title = truncate((input.title ?? "").trim() || suggestedTitle || firstLine(description), MAX_TITLE);
     const task: Task = {
       id: store.allocateTaskId(),
       title,
@@ -374,6 +376,27 @@ export class TaskRunner {
   private async taskBranchBase(task: Task, repo: Repo): Promise<string> {
     const base = `agent-hub/${task.id.toLowerCase()}-${slugify(task.title, 32)}`;
     return (await isValidBranchName(repo.path, base)) ? base : `agent-hub/${task.id.toLowerCase()}`;
+  }
+
+  /**
+   * Renames the task, in any state (also while it runs). The hub and what the agents get from now on use the new title:
+   * their prompts, new commits, and a branch, document or pull request created later. The task's branch, documents
+   * already started and an open pull request keep their names.
+   */
+  rename(id: string, value: unknown): Task {
+    const task = this.get(id);
+    if (typeof value !== "string") throw new HttpError(400, "'title' must be a string");
+    // A title is one line: line breaks and runs of spaces become a single space.
+    const title = value.replace(/\s+/g, " ").trim();
+    if (!title) throw new HttpError(400, "The title cannot be empty");
+    if (title.length > MAX_TITLE) throw new HttpError(400, `The title is too long (max ${MAX_TITLE} characters)`);
+    if (title === task.title) return task;
+    const previous = task.title;
+    task.title = title;
+    this.emit(task, { type: "info", text: `You renamed the task from "${previous}" to "${title}"` });
+    this.comm(task, { from: "user", to: "manager", kind: "lifecycle", text: `Renamed the task (it was "${previous}")` });
+    this.publish(task);
+    return task;
   }
 
   cancel(id: string): Task {

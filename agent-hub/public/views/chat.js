@@ -271,6 +271,8 @@ function openChat(main, chatId) {
   const url = `/api/chats/${encodeURIComponent(chatId)}`;
   let chat = null;
   let closed = false;
+  /** The task title the header shows. */
+  let shownTaskTitle = null;
   /** The element of each item, and of each answer still streaming (by message id). */
   const elements = new Map();
   const streams = new Map();
@@ -339,6 +341,8 @@ function openChat(main, chatId) {
   };
   const unsubscribe = subscribe((kind, payload) => {
     if (kind === "chats" && payload?.removed === chatId) gone("This chat was deleted.");
+    // The chat's task was renamed.
+    if (kind === "tasks" && chat?.task && liveTaskTitle(chat.task) !== shownTaskTitle) renderMeta();
   });
   fillModels(modelSelect, null, null).then(() => chat && renderMeta());
   text.focus();
@@ -385,6 +389,7 @@ function openChat(main, chatId) {
     const running = chat.status === "running";
     title.textContent = chat.title;
     const tokens = (chat.usage?.inputTokens ?? 0) + (chat.usage?.outputTokens ?? 0);
+    shownTaskTitle = chat.task ? liveTaskTitle(chat.task) : null;
     setContent(
       meta,
       chip(chat.repoName ? `Workspace: ${chat.repoName}` : "No workspace", "outline", chat.workspace),
@@ -394,9 +399,9 @@ function openChat(main, chatId) {
             {
               class: "chip chip-info-soft chat-task-chip",
               href: `#/tasks/${encodeURIComponent(chat.task.id)}`,
-              title: `The agent answers from task ${chat.task.id}: ${chat.task.title}. Click to open the task.`,
+              title: `The agent answers from task ${chat.task.id}: ${shownTaskTitle}. Click to open the task.`,
             },
-            `Task: ${chat.task.id} · ${chat.task.title}`,
+            `Task: ${chat.task.id} · ${shownTaskTitle}`,
           )
         : null,
       chat.allowed?.edits ? allowance("Edits allowed", { edits: false }) : null,
@@ -608,6 +613,11 @@ function openChat(main, chatId) {
 
 function composerInput(placeholder) {
   return h("textarea", { class: "input", rows: "3", placeholder, "aria-label": "Message" });
+}
+
+/** The title of a chat's task as the hub has it now (the chat's own copy is updated only with its next message). */
+function liveTaskTitle(ref) {
+  return state.tasks.get(ref.id)?.title ?? ref.title;
 }
 
 /** The runtime's diff of one file, with the header that makes the diff view name the file. */

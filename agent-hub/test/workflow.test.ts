@@ -15,6 +15,7 @@ import type { PullRequestCreator, PullRequestRequest } from "../src/remote.ts";
 import type { RepoService } from "../src/repos.ts";
 import { runShellCommand, type CommandRunner } from "../src/shell.ts";
 import { DataSync } from "../src/datasync.ts";
+import { Store } from "../src/store.ts";
 import { TodoService } from "../src/todos.ts";
 import { pullRequestBody } from "../src/workflow/runner.ts";
 import { summarizeTask } from "../src/workflow/summary.ts";
@@ -2045,6 +2046,119 @@ describe("change requests", () => {
       assert.equal(h.driver.prompts.coder?.length, 1, "the coder was not asked to start over");
       assert.ok(h.store.recentComm({ taskId: task.id }).some((entry) => entry.from === "planner" && entry.kind === "plan" && entry.text.startsWith("Re-plan for U2: the Execute & verify team revises its work - Only the tests change")));
     } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe("renaming a task", () => {
+  test("the user renames a task in any state: the hub and what the agents get next use the new title; the branch and an open pull request keep their names", async () => {
+    const requests: PullRequestRequest[] = [];
+    const creator: PullRequestCreator = {
+      canCreate: async () => true,
+      findOpen: async () => null,
+      create: async (_remote, request) => {
+        requests.push(request);
+        return { url: "https://github.com/acme/sample/pull/9", number: 9, draft: request.draft };
+      },
+    };
+    const h = createHarness(
+      { coder: [steps(writeFile("greet.js", "export const greet = (name) => `Hello ${name}`;\n"), submitWork("Add greet()"))], "code-reviewer": [submitReview("approve")] },
+      { pullRequests: creator },
+    );
+    const port = await new Promise<number>((resolve) => {
+      const probe = net.createServer().listen(0, "127.0.0.1", () => {
+        const { port: free } = probe.address() as net.AddressInfo;
+        probe.close(() => resolve(free));
+      });
+    });
+    const server = createHttpServer({
+      host: "127.0.0.1",
+      port,
+      publicDir: path.join(import.meta.dirname, "..", "public"),
+      router: createApiRouter({
+        store: h.store,
+        bus: h.bus,
+        runner: h.runner,
+        copilot: {} as CopilotService,
+        repos: {} as RepoService,
+        todos: {} as TodoService,
+        sync: {} as DataSync,
+        chats: {} as ChatService,
+        build: { version: "test", commit: null, ui: "test" },
+      }),
+    });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    const rename = async (id: string, body: unknown) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/tasks/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      return { status: response.status, json: (await response.json()) as { error?: string; title?: string } };
+    };
+    try {
+      addRemote(h);
+      // The task waits in the queue.
+      h.setReady(false);
+      const task = h.store.getTask((await h.runner.submit({ description: "Add a greeter", kind: "coding", repoId: "sample" })).id)!;
+      assert.equal(task.status, "queued");
+      const published: string[] = [];
+      h.bus.onGlobal((message) => {
+        if (message.type === "task" && message.task.id === task.id) published.push(message.task.title);
+      });
+      const streamed: string[] = [];
+      h.bus.onTask(task.id, (message) => {
+        if (message.type === "task") streamed.push(message.task.title);
+      });
+
+      // A title is one line of up to 100 characters.
+      assert.deepEqual(await rename(task.id, {}), { status: 400, json: { error: "'title' must be a string" } });
+      assert.deepEqual(await rename(task.id, { title: " \n\t " }), { status: 400, json: { error: "The title cannot be empty" } });
+      assert.deepEqual(await rename(task.id, { title: "x".repeat(101) }), { status: 400, json: { error: "The title is too long (max 100 characters)" } });
+      assert.deepEqual(await rename("T-404", { title: "Greet" }), { status: 404, json: { error: "Task T-404 not found" } });
+      assert.throws(() => h.runner.rename(task.id, 7), /'title' must be a string/);
+      assert.deepEqual([task.title, published, streamed], ["Add a greeter", [], []], "nothing changed");
+      const events = (await h.store.readEvents(task.id)).length;
+
+      // Before the task starts: the new title is saved, shown and recorded.
+      const renamed = await rename(task.id, { title: "  Greet people\n  by name\t" });
+      assert.deepEqual([renamed.status, renamed.json.title, task.title], [200, "Greet people by name", "Greet people by name"]);
+      assert.deepEqual([published, streamed], [["Greet people by name"], ["Greet people by name"]]);
+      const recorded = (await h.store.readEvents(task.id)).slice(events);
+      assert.deepEqual(
+        recorded.map((event) => [event.type, event.text]),
+        [["info", 'You renamed the task from "Add a greeter" to "Greet people by name"']],
+      );
+      const log = h.store.recentComm({ taskId: task.id }).at(-1)!;
+      assert.deepEqual([log.from, log.to, log.kind, log.text, log.taskTitle], ["user", "manager", "lifecycle", 'Renamed the task (it was "Add a greeter")', "Greet people by name"]);
+      // The same title again changes nothing.
+      assert.equal(h.runner.rename(task.id, "Greet people by name "), task);
+      assert.equal(published.length, 1);
+      assert.equal((await h.store.readEvents(task.id)).length, events + 1);
+
+      // When it runs, its branch, the agents' prompts and the commits take the new title.
+      h.setReady(true);
+      h.runner.pump();
+      await h.runner.idle();
+      assert.equal(task.status, "completed", String(task.error));
+      const branch = task.branch!;
+      assert.equal(branch, `agent-hub/${task.id.toLowerCase()}-greet-people-by-name`);
+      assert.match(h.driver.prompts.coder![0]!, new RegExp(`^# Task ${task.id}: Greet people by name$`, "m"));
+      assert.equal(h.driver.specsFor("coder")[0]!.title, "Greet people by name");
+      assert.match(git(h.repoPath, "log", "-1", "--format=%b", branch), /^Greet people by name\n/);
+
+      // A pull request opened later takes the newest title; renaming after that leaves the branch and the pull request alone.
+      h.runner.rename(task.id, "Say hello");
+      assert.equal((await h.runner.pullRequest(task.id)).pullRequest?.number, 9);
+      assert.deepEqual(requests.map((request) => request.title), ["Say hello"]);
+      assert.equal((await rename(task.id, { title: "Say hello to people" })).status, 200);
+      assert.deepEqual([task.title, task.branch, branchExists(h.repoPath, branch), task.pullRequest?.number, requests.length], ["Say hello to people", branch, true, 9, 1]);
+
+      // The new title survives a restart.
+      h.store.flushAllSync();
+      const reloaded = new Store(path.join(h.root, "data"));
+      reloaded.load();
+      assert.equal(reloaded.getTask(task.id)?.title, "Say hello to people");
+    } finally {
+      server.closeAllConnections();
+      server.close();
       h.cleanup();
     }
   });

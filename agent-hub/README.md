@@ -186,6 +186,12 @@ The **📝 Original request** link under the task's title (and the **Request** t
 asked for changes) shows what you asked for: the original description in full, then every change request
 in order, with its state, who handled it and their answer.
 
+**✎** next to the title renames the task, at any time, even while it runs (Enter saves, Esc cancels; up to
+100 characters). The hub shows the new title everywhere, and what the agents get from then on uses it:
+their prompts, new commits, and a pull request opened later. A task that has not started yet also gets its
+branch named after it. The task's branch, the documents it already started and an open pull request keep
+their names. The timeline and the manager's log record the rename.
+
 To ask about the task - why it failed, what the reviewers said, what changed - use **💬 Chat about this
 task** next to its actions: it opens a [live chat](#live-chat) whose agent answers from the task.
 
@@ -891,7 +897,7 @@ test output. Use a private repository.
 | `GET /api/sync` · `GET /api/sync/branches?repoId=` | Data sync: the branch prefix (`task_data/`) and this machine's name / the data branches on the repository's remote |
 | `POST /api/sync/push` | Push the data to `task_data/<name>` (`repoId`, `name`) |
 | `GET /api/sync/preview?repoId=&name=` · `POST /api/sync/load` | What loading a data branch would do / load it (`repoId`, `name`, `mode`: `merge` or `replace`, optional `sha` from the preview: refused with `409` when the branch changed since) |
-| `GET/POST /api/tasks` · `GET/DELETE /api/tasks/:id` | Tasks (`kind`: `auto`, `coding`, `testing`, `design`, `document`, `design-coding`, `review`; optional `managerModel` for Auto; `reviewTarget` (pull request number/URL or branch) and optional `peerReviewerModel` for Code review) |
+| `GET/POST /api/tasks` · `GET/PATCH/DELETE /api/tasks/:id` | Tasks (`kind`: `auto`, `coding`, `testing`, `design`, `document`, `design-coding`, `review`; optional `managerModel` for Auto; `reviewTarget` (pull request number/URL or branch) and optional `peerReviewerModel` for Code review); `PATCH` renames a task in any state (`title`: one line, up to 100 characters) |
 | `POST /api/tasks/:id/cancel` · `POST /api/tasks/:id/retry` · `POST /api/tasks/:id/input` | Control and answers |
 | `POST /api/tasks/:id/change-request` | Request changes to a task that is not running (`request`, optional `rounds`; optional `stage` hands it to that stage directly, otherwise the manager re-plans the task for it; a code review's request goes to its reviewers, `rounds` being final-review rounds) |
 | `PUT /api/tasks/:id/queued-request` | Queue one change request while the task runs (`request`, optional `stage`, `rounds`); the manager sends it when the run ends. With `version` and `queuedAt` (from `task.queuedRequest`) it edits the one queued |

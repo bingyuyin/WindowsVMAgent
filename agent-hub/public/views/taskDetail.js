@@ -230,7 +230,23 @@ export function taskDetailView(root, { params }) {
   const deliveryHero = h("div", { class: "delivery" });
   const deliveryResult = h("div", { class: "delivery" });
 
-  const titleBox = h("div", { class: "detail-title-row" });
+  // The title row's parts stay in place across renders (a running task re-renders often), so that the title's
+  // editor - and the focus in it - survive them.
+  const titleTop = h("div", { class: "task-card-top" });
+  const titleHeading = h("h1", { class: "detail-title" });
+  const renameButton = h("button", { class: "btn btn-ghost btn-xs detail-rename", type: "button", title: "Rename this task", "aria-label": "Rename task", onclick: startRename }, "✎");
+  const titleLine = h("div", { class: "detail-title-line" });
+  const requestsLink = h("button", {
+    class: "btn-link requests-link",
+    type: "button",
+    hidden: true,
+    title: "What you asked for: the original request and every change request after it",
+    onclick: () => selectTab("requests"),
+  });
+  const titleActions = h("div", { class: "detail-actions" });
+  const titleBox = h("div", { class: "detail-title-row" }, h("div", { class: "grow" }, titleTop, titleLine, requestsLink), titleActions);
+  /** The open title editor: { input, save, cancel, hint, busy }. */
+  let titleEditor = null;
   const metaBox = h("div", { class: "meta-grid" });
   const heroBox = h("div");
   const heroElapsed = h("span", { class: "muted small mono" });
@@ -547,27 +563,99 @@ export function taskDetailView(root, { params }) {
     const changes = task.changeRequests?.length ?? 0;
     const queuedNote = task.queuedRequest ? " · 1 queued" : "";
     setContent(
-      titleBox,
-      h(
-        "div",
-        { class: "grow" },
-        h(
-          "div",
-          { class: "task-card-top" },
-          chip(status.label, status.cls),
-          h("span", { class: "task-id mono" }, task.id),
-          chip(KIND_LABELS[task.kind], "outline"),
-          task.todoId ? h("a", { class: "chip chip-info-soft", href: "#/todos", title: "This task was sent from the to-do list" }, `from to-do ${task.todoId}`) : null,
-        ),
-        h("h1", { class: "detail-title" }, task.title),
-        h(
-          "button",
-          { class: "btn-link requests-link", title: "What you asked for: the original request and every change request after it", onclick: () => selectTab("requests") },
-          changes ? `📝 Original request and ${changes} change request${changes === 1 ? "" : "s"}${queuedNote}` : `📝 Original request${queuedNote}`,
-        ),
-      ),
-      h("div", { class: "detail-actions" }, actions),
+      titleTop,
+      chip(status.label, status.cls),
+      h("span", { class: "task-id mono" }, task.id),
+      chip(KIND_LABELS[task.kind], "outline"),
+      task.todoId ? h("a", { class: "chip chip-info-soft", href: "#/todos", title: "This task was sent from the to-do list" }, `from to-do ${task.todoId}`) : null,
     );
+    if (titleEditor) renderRenameHint();
+    else {
+      if (titleHeading.textContent !== task.title) titleHeading.textContent = task.title;
+      if (!titleLine.contains(titleHeading)) setContent(titleLine, titleHeading, renameButton);
+    }
+    requestsLink.hidden = false;
+    requestsLink.textContent = changes ? `📝 Original request and ${changes} change request${changes === 1 ? "" : "s"}${queuedNote}` : `📝 Original request${queuedNote}`;
+    setContent(titleActions, actions);
+  }
+
+  /** Turns the title into a text box: Enter (or Save) renames the task, Esc (or Cancel) leaves it as it was. */
+  function startRename() {
+    if (titleEditor) {
+      titleEditor.input.focus();
+      return;
+    }
+    const input = h("input", { class: "input detail-title-input", type: "text", maxlength: "100", value: task.title, "aria-label": "Task title", autocomplete: "off" });
+    const save = h("button", { class: "btn btn-primary btn-sm", type: "submit" }, "Save");
+    const cancel = h("button", { class: "btn btn-sm", type: "button", onclick: () => closeRename(true) }, "Cancel");
+    const hint = h("small", { class: "muted detail-title-hint" });
+    const form = h(
+      "form",
+      {
+        class: "detail-title-edit",
+        onsubmit: saveRename,
+        onkeydown: (event) => {
+          if (event.key !== "Escape" || titleEditor?.busy) return;
+          event.preventDefault();
+          closeRename(true);
+        },
+      },
+      input,
+      save,
+      cancel,
+      hint,
+    );
+    input.addEventListener("input", () => (save.disabled = !input.value.trim()));
+    titleEditor = { input, save, cancel, hint, busy: false };
+    renderRenameHint();
+    setContent(titleLine, form);
+    input.focus();
+    input.select();
+  }
+
+  /** What renaming leaves as it was: the task's branch and its pull request keep their names. */
+  function renderRenameHint() {
+    const kept = task.branch
+      ? ` The branch ${task.branch}${task.pullRequest ? " and the pull request keep their names" : " keeps its name"}.`
+      : " The task's branch will be named after the new title.";
+    titleEditor.hint.textContent = `Enter saves · Esc cancels.${kept}`;
+  }
+
+  async function saveRename(event) {
+    event.preventDefault();
+    const editor = titleEditor;
+    if (!editor || editor.busy) return;
+    const title = editor.input.value.replace(/\s+/g, " ").trim();
+    if (!title) {
+      editor.input.focus();
+      return;
+    }
+    if (title === task.title) {
+      closeRename(true);
+      return;
+    }
+    editor.busy = true;
+    editor.input.readOnly = true;
+    editor.save.disabled = editor.cancel.disabled = true;
+    try {
+      const renamed = await patch(`/api/tasks/${encodeURIComponent(task.id)}`, { title });
+      task.title = renamed.title;
+      if (titleEditor === editor) closeRename(true);
+    } catch (error) {
+      toast(error.message, "error");
+      editor.busy = false;
+      editor.input.readOnly = false;
+      editor.save.disabled = editor.cancel.disabled = false;
+      editor.input.focus();
+    }
+  }
+
+  function closeRename(focusButton) {
+    if (!titleEditor) return;
+    titleEditor = null;
+    titleHeading.textContent = task.title;
+    setContent(titleLine, titleHeading, renameButton);
+    if (focusButton) renameButton.focus();
   }
 
   function renderMeta() {
