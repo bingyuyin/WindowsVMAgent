@@ -27,6 +27,11 @@ export interface PolicyOptions {
   scratchRoots?: readonly string[];
   /** Extra folders the agent may read but not write (e.g. skill folders). */
   readRoots?: readonly string[];
+  /**
+   * The retrospective agent: it reads files only (its folder, its scratch folder and the read roots) - no shell
+   * commands, whose reach the hub cannot bound (`cd`, variables, providers) - and has no web or MCP access.
+   */
+  confined?: boolean;
 }
 
 const APPROVE: PolicyDecision = { kind: "approve-once" };
@@ -83,19 +88,24 @@ export function evaluatePermission(request: PermissionRequestLike, options: Poli
       return APPROVE;
     }
     case "shell":
-      return evaluateShell(request, options);
+      return options.confined ? reject(CONFINED_SHELL) : evaluateShell(request, options);
     case "memory":
       return reject("Persistent memory is disabled for hub agents.");
     case "url":
+      return options.confined ? reject(CONFINED_OFFLINE) : APPROVE;
     case "custom-tool":
     case "hook":
       return APPROVE;
     case "mcp":
+      if (options.confined) return reject(CONFINED_OFFLINE);
       return options.readOnly && request.readOnly === false ? reject("Read-only reviewer: only read-only MCP tools are allowed.") : APPROVE;
     default:
       return options.readOnly ? reject(`Read-only reviewer: '${request.kind}' operations are not allowed.`) : APPROVE;
   }
 }
+
+const CONFINED_OFFLINE = "The retrospective works offline: use the hub's evidence and the files you can read, without web or MCP tools.";
+const CONFINED_SHELL = "The retrospective runs no commands: read files with the view, grep and glob tools, and work from the evidence in your prompt.";
 
 function evaluateShell(request: PermissionRequestLike, options: PolicyOptions): PolicyDecision {
   // Runtimes may report a whole PowerShell line as one segment, so split again ourselves.

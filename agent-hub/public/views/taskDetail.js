@@ -30,7 +30,8 @@ import {
   worksDetached,
 } from "../lib/dom.js";
 import { renderDiff, renderMarkdown } from "../lib/markdown.js";
-import { state } from "../lib/store.js";
+import { state, subscribe } from "../lib/store.js";
+import { loadModels, modelOptions } from "./models.js";
 
 const ACTIVE = ["queued", "running", "needs-input"];
 const REVIEWER_ROLE = { design: "design-reviewer", document: "doc-reviewer", coding: "code-reviewer", testing: "executor" };
@@ -146,6 +147,47 @@ const requestedText = (request) =>
   request.queuedAt ? `queued ${relTime(request.queuedAt)} while the task ran, sent ${relTime(request.requestedAt)}` : `requested ${relTime(request.requestedAt)}`;
 const REVISION_LABELS = { added: "new", revised: "changed", removed: "removed" };
 const roundsTabLabel = (task) => (task.stages.length && task.stages.every((stage) => stage.kind === "testing") ? "Test runs" : "Rounds");
+
+// ---- Retrospectives ------------------------------------------------------------------------------
+const RETRO_STATUS = { running: ["Running", "info"], done: ["Done", "success"], failed: ["Failed", "danger"], cancelled: ["Stopped", "neutral"] };
+const RETRO_SEVERITY = { high: "danger", medium: "warning", low: "neutral" };
+const RETRO_CATEGORIES = {
+  navigation: "Navigation",
+  checks: "Automated checks",
+  standards: "Coding standards",
+  "always-loaded": "Always-loaded text",
+  "tool-economy": "Tool economy",
+  "no-op": "No-op",
+  "info-access": "Information access",
+};
+const RETRO_TARGETS = [
+  ["repo", "Repository", "The repository's agent setup: instruction files, agent profiles, skills, prompt files and the docs agents navigate by"],
+  ["ci", "CI checks", "The repository's pipelines, analyzers and checks"],
+  ["hub", "Agent Hub", "Agent Hub itself: its skills, the prompts it gives each role, its tools and workflow"],
+];
+const RETRO_DECISIONS = [
+  ["accepted", "Accept"],
+  ["deferred", "Defer"],
+  ["rejected", "Reject"],
+];
+/** A task can be looked back on once it has finished, when agents worked on it. */
+const canLookBack = (task) => !ACTIVE.includes(task.status) && Boolean(task.agents?.length || task.sessions?.length);
+const retroTabLabel = (task) =>
+  task.retro?.status === "done" ? `Retrospective (${task.retro.candidates.length})` : task.retro?.status === "running" ? "Retrospective …" : "Retrospective";
+/** The to-do is still on the list (a proposal's to-do can be deleted there). */
+const onTodoList = (id) => state.todos.some((todo) => todo.id === id);
+
+/** A skill an agent was asked to load (required: a repository skill its task requires), marked once it loaded it. */
+function skillChip(name, loaded, required) {
+  const title = required
+    ? loaded
+      ? "Repository skill this task requires: loaded"
+      : "Repository skill this task requires: not loaded yet"
+    : loaded
+      ? "Loaded"
+      : "The agent is asked to load it";
+  return h("span", { class: `skill-chip${loaded ? " loaded" : ""}${required ? " required" : ""}`, title }, loaded ? `✓ ${name}` : name);
+}
 const EVENT_ICONS = {
   status: "●",
   phase: "▸",
@@ -213,6 +255,8 @@ export function taskDetailView(root, { params }) {
   let showDropped = false;
   let diffSelection = null;
   let renderedInputId = null;
+  // A retrospective request (start, stop, triage, to-do) is in flight.
+  let retroBusy = false;
   const signatures = {};
   const toolRows = new Map();
   const toolStatus = new Map();
@@ -289,6 +333,8 @@ export function taskDetailView(root, { params }) {
 
   load();
   const ticker = setInterval(() => task && ACTIVE.includes(task.status) && renderMeta(), 5000);
+  // A proposal's to-do deleted on the to-do list offers "Add to to-do list" again.
+  const unsubscribe = subscribe((kind) => kind === "todos" && task && activeTab === "retro" && renderRetro(false));
   const heroTicker = setInterval(() => {
     if (task && ["running", "needs-input"].includes(task.status) && task.phaseStartedAt) {
       heroElapsed.textContent = `${duration(task.phaseStartedAt)} in this step`;
@@ -419,6 +465,11 @@ export function taskDetailView(root, { params }) {
     const plannedReview = plan.review;
     const reviewTarget = task.review?.target;
     const reviewStatus = task.status === "completed" ? "approved" : ACTIVE.includes(task.status) ? "running" : task.status === "failed" ? "failed" : "pending";
+    const planSkills = plannedReview
+      ? plannedReview.skills?.length
+        ? [["Reviewers", plannedReview.skills]]
+        : []
+      : plan.stages.filter((stage) => plan.skills?.[stage]?.length).map((stage) => [`${STAGE_LABELS[stage]} team`, plan.skills[stage]]);
     setContent(
       planBox,
       h(
@@ -479,6 +530,14 @@ export function taskDetailView(root, { params }) {
               { class: "small" },
               h("span", { class: "muted" }, "Reviewing "),
               reviewTarget ? reviewTargetLabel(reviewTarget) : h("span", { class: "mono" }, plannedReview.target),
+            )
+          : null,
+        planSkills.length
+          ? h(
+              "p",
+              { class: "small plan-skills" },
+              h("span", { class: "muted" }, "Repository skills the manager requires: "),
+              planSkills.map(([team, names], index) => [index ? h("span", { class: "muted" }, " · ") : null, `${team}: `, names.map((name) => h("span", { class: "skill-chip" }, name))]),
             )
           : null,
         plan.briefing
@@ -558,6 +617,21 @@ export function taskDetailView(root, { params }) {
         "💬 Chat about this task",
       ),
     );
+    if (task.retro || canLookBack(task)) {
+      actions.push(
+        h(
+          "button",
+          {
+            class: "btn",
+            title: task.retro
+              ? "The retrospective of this task: proposals for the agents' environment"
+              : "Look back on this task: an agent reads what happened (sanitized) and proposes changes to the repository's agent setup, its CI and Agent Hub",
+            onclick: openRetro,
+          },
+          task.retro?.status === "running" ? "🔍 Retrospective …" : "🔍 Retrospective",
+        ),
+      );
+    }
     if (ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-danger-outline", onclick: cancelTask }, "Cancel"));
     if (!ACTIVE.includes(task.status)) actions.push(h("button", { class: "btn btn-ghost-danger", onclick: deleteTask }, "Delete"));
     const changes = task.changeRequests?.length ?? 0;
@@ -1273,6 +1347,10 @@ export function taskDetailView(root, { params }) {
           const detached = worksDetached(role);
           const tokens = agent ? (agent.usage?.inputTokens ?? 0) + (agent.usage?.outputTokens ?? 0) : 0;
           const skills = agent?.skills ?? ROLE_SKILLS[role];
+          const loadedSkills = new Set(agent?.loadedSkills ?? []);
+          const repoSkills = agent?.repoSkills ?? [];
+          // Repository skills the agent loaded on its own, besides the ones its task requires.
+          const otherSkills = [...loadedSkills].filter((skill) => !skills.includes(skill) && !repoSkills.includes(skill));
           // A started agent shows the profiles its session loaded; before that, the ones its role is mapped to.
           const profiles = agent?.sessionId ? (agent.profiles ?? []) : profilesForRole(role);
           const recoveries = agent?.recoveries ? ` · recovered ${agent.recoveries}×` : "";
@@ -1327,7 +1405,16 @@ export function taskDetailView(root, { params }) {
                     : "not started",
               ),
               skills.length ? h("dt", {}, "Skills") : null,
-              skills.length ? h("dd", { class: "small" }, skills.map((skill) => h("span", { class: "skill-chip" }, skill))) : null,
+              skills.length ? h("dd", { class: "small" }, skills.map((skill) => skillChip(skill, loadedSkills.has(skill), false))) : null,
+              repoSkills.length || otherSkills.length ? h("dt", {}, "Repo skills") : null,
+              repoSkills.length || otherSkills.length
+                ? h(
+                    "dd",
+                    { class: "small" },
+                    repoSkills.map((skill) => skillChip(skill, loadedSkills.has(skill), true)),
+                    otherSkills.map((skill) => skillChip(skill, true, false)),
+                  )
+                : null,
               profiles.length ? h("dt", {}, "Profile") : null,
               profiles.length
                 ? h(
@@ -1661,6 +1748,7 @@ export function taskDetailView(root, { params }) {
   function renderTabs() {
     const docStage = task.stages.find((stage) => isDocStage(stage.kind));
     const documentCount = documentsOfTask().length;
+    const retroTab = task.retro || canLookBack(task) ? ["retro", retroTabLabel(task)] : null;
     const tabs =
       isCodeReviewTask(task)
         ? [
@@ -1670,7 +1758,8 @@ export function taskDetailView(root, { params }) {
             ["changes", "Changes"],
             ["timeline", "Timeline"],
             ["context", "Context"],
-          ]
+            retroTab,
+          ].filter(Boolean)
         : [
             ["conversation", roundsTabLabel(task)],
             ["requests", requestsTabLabel(task)],
@@ -1679,6 +1768,7 @@ export function taskDetailView(root, { params }) {
             ["changes", "Changes"],
             ["context", "Context"],
             ["result", "Result"],
+            retroTab,
           ].filter(Boolean);
     if (!tabs.some(([tabId]) => tabId === activeTab)) activeTab = tabs[0][0];
     setContent(
@@ -1718,6 +1808,7 @@ export function taskDetailView(root, { params }) {
       review: renderReview,
       discussion: renderDiscussion,
       requests: renderRequests,
+      retro: renderRetro,
     };
     renderers[activeTab]?.(force);
   }
@@ -3560,6 +3651,307 @@ export function taskDetailView(root, { params }) {
     }
   }
 
+  // ---- Retrospective -----------------------------------------------------------------------
+
+  /** The task's retrospective: proposals for the agents' environment, grouped by what they change, for the user to triage. */
+  function renderRetro(force) {
+    const retro = task.retro;
+    const listed = (retro?.candidates ?? []).filter((candidate) => candidate.todoId && onTodoList(candidate.todoId)).map((candidate) => candidate.id);
+    const signature = JSON.stringify([task.status, retro ?? null, retroBusy, canLookBack(task), listed]);
+    if (!force && signatures.retro === signature) return;
+    signatures.retro = signature;
+    if (!retro) {
+      setContent(
+        tabBody,
+        h(
+          "section",
+          { class: "card retro-intro" },
+          h("h2", { class: "section-title" }, "Retrospective"),
+          h(
+            "p",
+            {},
+            "Look back on how the agents worked on this task. A retrospective agent proposes changes to their environment - the repository's instructions, profiles and skills, its CI checks, and Agent Hub's own skills and prompts - so that the next task runs with less friction. It changes nothing: you decide what to apply.",
+          ),
+          retroHowItWorks(),
+          h(
+            "div",
+            { class: "row" },
+            h("button", { class: "btn btn-primary", disabled: retroBusy || !canLookBack(task), onclick: startRetro }, "🔍 Start a retrospective"),
+            canLookBack(task) ? null : h("span", { class: "muted small" }, ACTIVE.includes(task.status) ? "Available once the task has finished." : "The task never ran."),
+          ),
+        ),
+      );
+      return;
+    }
+    const [label, cls] = RETRO_STATUS[retro.status] ?? [retro.status, "neutral"];
+    const running = retro.status === "running";
+    const tokens = (retro.usage?.inputTokens ?? 0) + (retro.usage?.outputTokens ?? 0);
+    const decided = retro.candidates.filter((candidate) => candidate.decision).length;
+    const header = h(
+      "section",
+      { class: "card retro-card" },
+      h(
+        "div",
+        { class: "retro-head" },
+        h("span", { class: "retro-badge", "aria-hidden": "true" }, "🔍"),
+        h("strong", {}, "Retrospective"),
+        chip(label, cls),
+        h("span", { class: "spacer" }),
+        running
+          ? h("button", { class: "btn btn-sm btn-danger-outline", disabled: retroBusy, onclick: stopRetro }, "Stop")
+          : [
+              retro.status === "done" ? h("button", { class: "btn btn-sm", disabled: retroBusy, onclick: copyRetro }, "Copy as Markdown") : null,
+              h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  disabled: retroBusy || !canLookBack(task),
+                  title: canLookBack(task) ? "Run a new retrospective; it replaces this one" : "Available once the task has finished",
+                  onclick: startRetro,
+                },
+                "Run again",
+              ),
+            ],
+      ),
+      h(
+        "div",
+        { class: "muted small" },
+        `${retro.model} · started ${relTime(retro.startedAt)}${retro.finishedAt ? ` · took ${duration(retro.startedAt, retro.finishedAt)}` : ""} · read ${task.repoName} at `,
+        h("span", { class: "mono" }, shortSha(retro.sha)),
+        ` · ${retro.toolCalls} tool call${retro.toolCalls === 1 ? "" : "s"} · ${compactNumber(tokens)} tokens`,
+      ),
+      running ? spinner(retro.activity || "Working…") : null,
+      retro.status === "failed" ? h("div", { class: "callout callout-danger retro-error" }, retro.error || "The retrospective failed.") : null,
+      retro.status === "cancelled" ? h("div", { class: "callout retro-error" }, "The retrospective was stopped before it finished.") : null,
+      retro.summary ? h("div", { class: "retro-summary" }, renderMarkdown(retro.summary)) : null,
+      retro.metrics ? retroMetrics(retro.metrics) : null,
+      retro.gaps?.length
+        ? h(
+            "details",
+            { class: "sub-block" },
+            h("summary", { class: "label" }, `Evidence the hub withheld or could not find (${retro.gaps.length})`),
+            h("ul", { class: "small" }, retro.gaps.map((gap) => h("li", {}, gap))),
+          )
+        : null,
+      retro.status === "done"
+        ? h(
+            "p",
+            { class: "muted small retro-hint" },
+            retro.candidates.length
+              ? `${retro.candidates.length} proposal${retro.candidates.length === 1 ? "" : "s"}, most severe first${decided ? ` · ${decided} decided` : ""}. Accept, defer or reject each; make a to-do of the ones to carry out.`
+              : "No proposals: the agent found nothing in this run worth changing.",
+          )
+        : null,
+    );
+    const groups = RETRO_TARGETS.map(([target, title, about]) => {
+      const candidates = retro.candidates.filter((candidate) => candidate.target === target);
+      return candidates.length
+        ? h(
+            "section",
+            { class: "retro-group" },
+            h("h3", { class: "retro-group-title", title: about }, `${title} `, h("span", { class: "count" }, String(candidates.length))),
+            candidates.map(retroCandidate),
+          )
+        : null;
+    });
+    setContent(tabBody, header, groups);
+  }
+
+  function retroHowItWorks() {
+    return h(
+      "ul",
+      { class: "small muted retro-how" },
+      h(
+        "li",
+        {},
+        "The hub first takes the run's numbers and short excerpts from the task's record and timeline, and removes secrets, identifiers and personal data. The agent sees only that - never the raw logs or session files.",
+      ),
+      h("li", {}, "It reads the repository read-only, at the commit the task started from, and the hub's skills and prompts - with read-only commands, no web access and nothing else on this machine."),
+      h("li", {}, "It follows the hub's retro skill, and the repository's retro routing map when there is one (.github/skills/agent-retro)."),
+    );
+  }
+
+  function retroMetrics(metrics) {
+    const facts = [
+      ["Rounds", metrics.rounds],
+      ["Reviews asking for changes", metrics.changesRequested],
+      ["Review comments", metrics.reviewComments],
+      ["Test runs", metrics.testRuns],
+      ["Unit-test fix loops", metrics.unitTestFixes],
+      ["Tool calls", metrics.failedToolCalls ? `${metrics.toolCalls} (${metrics.failedToolCalls} failed)` : metrics.toolCalls],
+      ["Recoveries", metrics.recoveries],
+      ["Warnings · errors", `${metrics.warnings} · ${metrics.errors}`],
+      ["Tokens", compactNumber(metrics.tokens)],
+      ["Redacted from excerpts", metrics.redactions],
+    ];
+    return h(
+      "div",
+      { class: "retro-metrics", "aria-label": "The run in numbers" },
+      facts.map(([name, value]) => h("div", { class: "retro-metric" }, h("div", { class: "retro-metric-value" }, String(value)), h("div", { class: "muted small" }, name))),
+    );
+  }
+
+  function retroCandidate(candidate) {
+    const decision = (value, text) =>
+      h(
+        "button",
+        {
+          class: `seg-item ${candidate.decision === value ? "active" : ""}`,
+          disabled: retroBusy,
+          "aria-pressed": String(candidate.decision === value),
+          title: candidate.decision === value ? "Click again to undo" : undefined,
+          onclick: () => decideRetro(candidate, candidate.decision === value ? null : value),
+        },
+        text,
+      );
+    const net = candidate.netLines;
+    return h(
+      "article",
+      { class: `comment retro-candidate retro-${candidate.severity}${candidate.decision ? ` is-${candidate.decision}` : ""}` },
+      h(
+        "div",
+        { class: "comment-head" },
+        h("span", { class: "mono comment-id" }, candidate.id),
+        chip(candidate.severity, RETRO_SEVERITY[candidate.severity] ?? "neutral"),
+        chip(RETRO_CATEGORIES[candidate.category] ?? candidate.category, "outline"),
+        chip(candidate.fixType, "outline"),
+        h("strong", { class: "retro-title" }, candidate.title),
+      ),
+      h(
+        "div",
+        { class: "small retro-artifact" },
+        h("span", { class: "muted" }, "Change "),
+        h("span", { class: "mono break" }, candidate.artifact),
+        net !== undefined && net !== null ? h("span", { class: "muted" }, ` · net ${net > 0 ? "+" : ""}${net} line${Math.abs(net) === 1 ? "" : "s"}`) : null,
+        " ",
+        copyButton(candidate.artifact),
+      ),
+      renderMarkdown(candidate.proposal),
+      h("div", { class: "small" }, h("span", { class: "muted" }, "Expected effect: "), candidate.expectedEffect),
+      candidate.dedupe ? h("div", { class: "small muted" }, `Related: ${candidate.dedupe}`) : null,
+      h(
+        "details",
+        { class: "sub-block" },
+        h("summary", { class: "label" }, `Evidence (${candidate.evidence.length})`),
+        h(
+          "ul",
+          { class: "small retro-evidence" },
+          candidate.evidence.map((ref) => h("li", {}, ref.role ? roleTag(ref.role) : null, ref.seq ? h("span", { class: "mono muted" }, ` event #${ref.seq}`) : null, ` ${ref.note}`)),
+        ),
+      ),
+      h(
+        "div",
+        { class: "row wrap comment-actions" },
+        h("div", { class: "seg seg-sm", role: "group", "aria-label": `Decide on ${candidate.id}` }, RETRO_DECISIONS.map(([value, text]) => decision(value, text))),
+        h("span", { class: "spacer" }),
+        candidate.todoId && onTodoList(candidate.todoId)
+          ? h("a", { class: "small", href: "#/todos", title: "The to-do made of this proposal" }, `On the to-do list as ${candidate.todoId} ↗`)
+          : h(
+              "button",
+              {
+                class: "btn btn-sm",
+                disabled: retroBusy,
+                title:
+                  candidate.target === "hub"
+                    ? "Note it on the to-do list (for no repository yet: choose Agent Hub's repository when you send it)"
+                    : `Note it on the to-do list for ${task.repoName}; this accepts the proposal`,
+                onclick: () => retroTodo(candidate),
+              },
+              "＋ Add to to-do list",
+            ),
+      ),
+    );
+  }
+
+  /** The title's Retrospective button: shows the retrospective, or offers to start one. */
+  function openRetro() {
+    if (task.retro) selectTab("retro");
+    else startRetro();
+  }
+
+  async function startRetro() {
+    if (!task || !canLookBack(task) || retroBusy) return;
+    const fallback = state.settings?.managerModel || task.managerModel || task.authorModel;
+    const select = h("select", { class: "input", "aria-label": "Model" }, h("option", { value: fallback }, fallback));
+    loadModels()
+      .then((models) => {
+        const chosen = select.value;
+        setContent(select, modelOptions(models, chosen));
+        if (!models.some((model) => model.id === chosen)) select.prepend(h("option", { value: chosen, selected: true }, chosen));
+      })
+      .catch(() => undefined);
+    const previous = task.retro;
+    const decided = previous?.candidates?.filter((candidate) => candidate.decision).length ?? 0;
+    const ok = await confirmDialog({
+      title: `Retrospective · ${task.id}`,
+      body: h(
+        "div",
+        { class: "stack" },
+        h(
+          "p",
+          {},
+          "An agent looks back on this task and proposes changes to the agents' environment: the repository's instructions, profiles and skills, its CI checks, and Agent Hub's own skills and prompts. It changes nothing; you decide what to apply.",
+        ),
+        retroHowItWorks(),
+        previous
+          ? h("div", { class: "callout callout-warning small" }, `This replaces the current retrospective${decided ? ` and your decisions on ${decided} of its proposals` : ""}. To-dos made from it stay on the list.`)
+          : null,
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Model"), select, h("small", { class: "muted" }, "A strong reasoning model gives better proposals. A run takes a few minutes.")),
+      ),
+      confirmText: "Start retrospective",
+    });
+    if (!ok) return;
+    await retroRequest(() => post(`/api/tasks/${encodeURIComponent(task.id)}/retro`, { model: select.value || undefined }));
+    if (task.retro) selectTab("retro", false);
+  }
+
+  const retroUrl = (suffix = "") => `/api/tasks/${encodeURIComponent(task.id)}/retro${suffix}`;
+
+  /** Sends a retrospective request; the task it returns (or `pick` finds in the response) is shown right away. */
+  async function retroRequest(send, pick = (result) => result) {
+    retroBusy = true;
+    if (activeTab === "retro") renderRetro(true);
+    try {
+      const updated = pick(await send());
+      if (updated?.id === task.id) {
+        task = updated;
+        renderAll();
+      }
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      retroBusy = false;
+      if (activeTab === "retro") renderRetro(true);
+    }
+  }
+
+  function decideRetro(candidate, decision) {
+    return retroRequest(() => patch(retroUrl(`/candidates/${encodeURIComponent(candidate.id)}`), { decision }));
+  }
+
+  function stopRetro() {
+    return retroRequest(() => post(retroUrl("/cancel"), {}));
+  }
+
+  function retroTodo(candidate) {
+    return retroRequest(
+      () => post(retroUrl(`/candidates/${encodeURIComponent(candidate.id)}/todo`), {}),
+      (result) => {
+        toast(`Added ${result.todo.id} to the to-do list`, "success");
+        return result.task;
+      },
+    );
+  }
+
+  async function copyRetro() {
+    try {
+      const { markdown } = await get(retroUrl("/markdown"));
+      await copyText(markdown);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
   async function cancelTask() {
     const ok = await confirmDialog({ title: `Cancel ${task.id}?`, body: h("p", {}, "Running agents are stopped. Work committed so far stays on the branch."), confirmText: "Cancel task", danger: true });
     if (!ok) return;
@@ -3618,6 +4010,7 @@ export function taskDetailView(root, { params }) {
 
   return () => {
     disposed = true;
+    unsubscribe();
     clearInterval(ticker);
     clearInterval(heroTicker);
     clearTimeout(reconnectTimer);

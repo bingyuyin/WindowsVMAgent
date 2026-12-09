@@ -35,7 +35,7 @@ import {
 import { findingsPrompt, finalPrompt, MAX_REVIEW_DIFF, nudgeFor, positionsPrompt, signoffPrompt, type ReviewTurnBase } from "../agents/reviewPrompts.ts";
 import type { ResolvedReviewTarget } from "../review/target.ts";
 import { evaluatePermission } from "../agents/policy.ts";
-import { roleGuidance, skillsForRole, type HubSkills } from "../context.ts";
+import { requiredRepoSkills, roleGuidance, skillsForRole, type HubSkills } from "../context.ts";
 import { DOC_EXTENSIONS, documentProblem, formatOfPath, isDocumentPath, placeholderProblem, renderDocTemplate, type DocTemplates } from "../docs.ts";
 import type { AgentWorkspace, TaskWorkspace } from "../git.ts";
 import {
@@ -80,6 +80,7 @@ import {
   type AuthorSubmission,
   type ChangeRequest,
   type CodeReview,
+  type ContextSkill,
   type CuratedComment,
   type DocumentSnapshot,
   type NewCommEntry,
@@ -185,6 +186,18 @@ interface ReviewStep {
   normalize: (input: unknown) => unknown;
 }
 
+/** One agent session's repository skills: those it must load and the skills it loaded (a fresh session starts over). */
+interface SkillCheck {
+  required: ContextSkill[];
+  loaded: Set<string>;
+  /** Tool calls that load a skill, until they finish. */
+  loading: Map<string, string>;
+  /** The agent was sent back once to load the missing skills. */
+  reminded: boolean;
+  /** It submitted again without them: accepted, and not checked again in this session. */
+  waived: boolean;
+}
+
 const REVIEW_TOOLS: Record<ReviewPhase, CodeReviewTool> = {
   findings: "submit_findings",
   positions: "submit_positions",
@@ -278,6 +291,7 @@ export class WorkflowEngine {
   /** While the manager re-plans the task for change requests: its validated decision once the planner submits. */
   private replanning = false;
   private pendingChange: ChangeDecision | null = null;
+  private readonly skillChecks = new Map<AgentRole, SkillCheck>();
 
   constructor(task: Task, options: EngineOptions) {
     this.task = task;
@@ -435,6 +449,7 @@ export class WorkflowEngine {
         rationale: plan.rationale,
         instructions: plan.instructions,
         briefing: plan.briefing,
+        ...(plan.skills ? { skills: plan.skills } : {}),
         ...(plan.review ? { review: plan.review } : {}),
         fallback: fallback || undefined,
         plannedAt: nowIso(),
@@ -1425,6 +1440,9 @@ export class WorkflowEngine {
     const hubNames = (hubSkills?.skills ?? []).map((skill) => skill.name);
     const skills = skillsForRole(role, task.context).filter((name) => hubNames.includes(name));
     const guidance = await roleGuidance(task.context, role, workingDirectory);
+    const repoSkills = requiredRepoSkills(task, role, stageKind, guidance.profiles.flatMap((profile) => profile.skills ?? []));
+    const check: SkillCheck = { required: repoSkills, loaded: new Set(), loading: new Map(), reminded: false, waived: false };
+    this.skillChecks.set(role, check);
     const handle = await driver.start({
       taskId: task.id,
       role,
@@ -1439,6 +1457,7 @@ export class WorkflowEngine {
           docFormat:
             stageKind && isDocStage(stageKind) ? (this.task.stages.find((stage) => stage.kind === stageKind)?.docFormat ?? "markdown") : undefined,
           guidance,
+          repoSkills,
         },
       ),
       readOnly,
@@ -1450,7 +1469,7 @@ export class WorkflowEngine {
       disabledSkills: hubNames.filter((name) => !skills.includes(name)),
       ...(guidance.excludedInstructions.length ? { excludedInstructions: guidance.excludedInstructions } : {}),
       submit: this.submitChannelFor(role, stageKind),
-      observer: hooks.observer(role, stageKind),
+      observer: this.watchSkills(role, check, hooks.observer(role, stageKind), workingDirectory),
       askUser: (question) => hooks.askUser(role, question),
       turnTimeoutMs: settings.turnTimeoutMinutes * 60_000,
     });
@@ -1460,6 +1479,10 @@ export class WorkflowEngine {
       info.model = model;
       info.sessionId = handle.sessionId;
       info.skills = skills;
+      if (repoSkills.length) info.repoSkills = repoSkills.map((skill) => skill.name);
+      else delete info.repoSkills;
+      if (check.loaded.size) info.loadedSkills = [...check.loaded];
+      else delete info.loadedSkills;
       if (profiles.length) info.profiles = profiles;
       else delete info.profiles;
     });
@@ -1477,15 +1500,97 @@ export class WorkflowEngine {
       to: role,
       kind: "spawn",
       stage: stageKind,
-      text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${profiles.length ? `; follows the repository's ${profiles.map((profile) => profile.name).join(", ")} agent profile${profiles.length > 1 ? "s" : ""}` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
+      text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${repoSkills.length ? `; repository skills it must load: ${repoSkills.map((skill) => skill.name).join(", ")}` : ""}${profiles.length ? `; follows the repository's ${profiles.map((profile) => profile.name).join(", ")} agent profile${profiles.length > 1 ? "s" : ""}` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
     });
     return handle;
+  }
+
+  /** Follows the skills an agent session loads: with the skill tool, by viewing a skill's SKILL.md, or as the runtime reports it. */
+  private watchSkills(role: AgentRole, check: SkillCheck, observer: AgentObserver, worktree: string): AgentObserver {
+    const repoSkills = (this.task.context?.skills ?? []).filter((skill) => skill.source === "repo");
+    const hubSkills = this.options.hubSkills;
+    const skillAt = (file: string | undefined): string | undefined => {
+      if (!file) return undefined;
+      const relative = path.relative(worktree, file).replace(/\\/g, "/").toLowerCase();
+      const repo = repoSkills.find((skill) => skill.path.toLowerCase() === relative);
+      if (repo || !hubSkills?.dir) return repo?.name;
+      const [folder, name, ...rest] = path.relative(hubSkills.dir, file).replace(/\\/g, "/").split("/");
+      return name?.toLowerCase() === "skill.md" && !rest.length ? hubSkills.skills.find((skill) => skill.path === folder)?.name : undefined;
+    };
+    const known = [...repoSkills, ...(hubSkills?.skills ?? [])];
+    const canonical = (name: string) => known.find((skill) => skill.name.toLowerCase() === name.toLowerCase())?.name ?? name;
+    const loaded = (skill: string) => {
+      if (check.loaded.has(skill)) return;
+      check.loaded.add(skill);
+      // A late event of a session that was replaced does not change the agent's state.
+      if (this.skillChecks.get(role) !== check) return;
+      this.options.hooks.agent(role, (agent) => {
+        agent.loadedSkills = [...check.loaded];
+      });
+    };
+    return {
+      onDelta: (messageId, text) => observer.onDelta(messageId, text),
+      onMessage: (text) => observer.onMessage(text),
+      onIntent: (text) => observer.onIntent(text),
+      onToolStart: (info) => {
+        if (!info.subAgent) {
+          const skill = info.skill ? canonical(info.skill) : skillAt(info.file);
+          if (skill) check.loading.set(info.id, skill);
+        }
+        observer.onToolStart(info);
+      },
+      onToolDone: (info) => {
+        const skill = check.loading.get(info.id);
+        check.loading.delete(info.id);
+        if (skill && info.success) loaded(skill);
+        observer.onToolDone(info);
+      },
+      onSkill: (info) => loaded(canonical(info.name)),
+      onUsage: (usage) => observer.onUsage(usage),
+      onError: (message) => observer.onError(message),
+      onInfo: (message) => observer.onInfo(message),
+      onHeartbeat: () => observer.onHeartbeat(),
+    };
+  }
+
+  /**
+   * An agent that submits without loading the repository skills its task requires is sent back once, to load them and
+   * check its work against them; a second submission without them is accepted with a warning.
+   */
+  private requireSkills(role: AgentRole, tool: string): void {
+    const check = this.skillChecks.get(role);
+    if (!check || check.waived) return;
+    const missing = check.required.filter((skill) => !check.loaded.has(skill.name));
+    if (!missing.length) return;
+    const { hooks } = this.options;
+    const names = missing.map((skill) => skill.name).join(", ");
+    const many = missing.length > 1;
+    const them = many ? "them" : "it";
+    if (check.reminded) {
+      check.waived = true;
+      hooks.emit({ type: "warning", role, text: `${ROLE_LABELS[role]} still did not load the repository skill${many ? "s" : ""} ${names}; accepted its submission anyway.` });
+      return;
+    }
+    check.reminded = true;
+    hooks.emit({ type: "warning", role, text: `${ROLE_LABELS[role]} submitted without loading the repository skill${many ? "s" : ""} ${names}; sent it back to load ${them} first.` });
+    hooks.comm({ from: "manager", to: role, kind: "nudge", text: `Load the repository skill${many ? "s" : ""} ${names}, check your work against ${them}, then submit again` });
+    throw new Error(
+      `Not accepted yet: this task requires the repository skill${many ? "s" : ""} ${missing.map((skill) => `\`${skill.name}\``).join(", ")} and you have not loaded ${them}. Load ${them} with the skill tool (or open ${missing.map((skill) => `\`${skill.path}\``).join(", ")} with the view tool), check your work against ${them} and fix what does not follow ${them}, then call \`${tool}\` again.`,
+    );
   }
 
   /** The terminal tool through which each kind of agent hands back its structured result. */
   private submitChannelFor(role: AgentRole, stageKind: StageKind | undefined): SubmitChannel {
     if (role === "planner") return { kind: "plan", onSubmit: (input) => this.acceptPlan(input) };
-    if (role === "executor") return { kind: "test", onSubmit: (input) => void (this.pendingTest = normalizeTestRun(input)) };
+    if (role === "executor") {
+      return {
+        kind: "test",
+        onSubmit: (input) => {
+          this.requireSkills(role, "submit_test_results");
+          this.pendingTest = normalizeTestRun(input);
+        },
+      };
+    }
     if (isCodeReviewRole(role)) {
       return {
         kind: "code-review",
@@ -1494,13 +1599,29 @@ export class WorkflowEngine {
           const step = this.reviewSteps.get(role);
           if (!step) throw new Error("No submission is expected from you right now.");
           if (step.tool !== tool) throw new Error(`This turn asks for \`${step.tool}\`, not \`${tool}\`. Call \`${step.tool}\`.`);
+          if (tool === "submit_findings") this.requireSkills(role, tool);
           this.reviewSubmissions.set(role, step.normalize(input));
         },
       };
     }
-    if (isReviewerRole(role)) return { kind: "review", onSubmit: (input) => void (this.pendingReview = this.checkVerdict(normalizeReview(input))) };
+    if (isReviewerRole(role)) {
+      return {
+        kind: "review",
+        onSubmit: (input) => {
+          this.requireSkills(role, "submit_review");
+          this.pendingReview = this.checkVerdict(normalizeReview(input));
+        },
+      };
+    }
     if (!stageKind) throw new Error(`${role} needs a stage`);
-    return { kind: "work", unitTests: stageKind === "coding", onSubmit: (input) => this.acceptWork(input, stageKind) };
+    return {
+      kind: "work",
+      unitTests: stageKind === "coding",
+      onSubmit: (input) => {
+        this.requireSkills(role, "submit_work");
+        return this.acceptWork(input, stageKind);
+      },
+    };
   }
 
   private checkVerdict(review: ReviewSubmissionInput): ReviewSubmissionInput {
@@ -1521,7 +1642,10 @@ export class WorkflowEngine {
       this.pendingChange = normalizeChangePlan(input, this.task);
       return;
     }
-    const plan = normalizePlan(input);
+    const plan = normalizePlan(
+      input,
+      (this.task.context?.skills ?? []).filter((skill) => skill.source === "repo").map((skill) => skill.name),
+    );
     // A request that reads as a review goes to the review team unless the planner, told so, confirms otherwise.
     const request = this.reviewRequest;
     if (request && !plan.review && !this.reviewRequestChallenged) {

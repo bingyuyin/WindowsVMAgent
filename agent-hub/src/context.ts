@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git, readFileAt } from "./git.ts";
 import {
+  isCodeReviewRole,
   isReviewerRole,
   ROLE_LABELS,
   type AgentRole,
@@ -10,6 +11,8 @@ import {
   type ContextSkill,
   type InstructionScope,
   type RepoContext,
+  type StageKind,
+  type Task,
 } from "./types.ts";
 import { nowIso, truncate } from "./util.ts";
 
@@ -63,6 +66,7 @@ export const ROLE_SKILLS: Record<AgentRole, string[]> = {
   fixer: ["test-fixing", "coding-best-practices"],
   "lead-reviewer": ["code-review"],
   "peer-reviewer": ["code-review"],
+  retro: ["technical-writing"],
 };
 
 /** Hub skills with the best practices of each technology, keyed by the stack labels `discoverContext` reports. */
@@ -90,6 +94,65 @@ export function techSkillsFor(stack: readonly string[]): string[] {
 export function skillsForRole(role: AgentRole, context: Pick<RepoContext, "stack"> | undefined): string[] {
   const tech = TECH_ROLES.has(role) ? techSkillsFor(context?.stack ?? []) : [];
   return [...new Set([...ROLE_SKILLS[role], ...tech])];
+}
+
+/** Words of a skill name that say nothing about when it applies ("rust-best-practices" applies to Rust work). */
+const SKILL_NAME_FILLER = new Set(["a", "an", "and", "best", "by", "for", "how", "in", "of", "on", "or", "practice", "practices", "skill", "skills", "the", "to", "with"]);
+const WORD_SUFFIXES = ["ations", "ation", "ating", "ated", "ates", "ate", "ings", "ing", "ions", "ion", "ers", "er", "ies", "ied", "ed", "es", "e", "s"];
+
+function wordStem(word: string): string {
+  for (const suffix of WORD_SUFFIXES) {
+    if (word.endsWith(suffix) && word.length - suffix.length >= 4) return word.slice(0, -suffix.length) + (suffix === "ies" || suffix === "ied" ? "y" : "");
+  }
+  return word;
+}
+
+/**
+ * The repository skills whose name the text mentions: every meaningful word of the name, as a whole word with the
+ * same stem ("Migrate the parser to Rust" names "rust-migration"; "JavaScript" does not name "java", nor "author"
+ * "auth"). Names made only of words shorter than three letters ("go") are too ambiguous to match.
+ */
+export function skillsNamedIn(skills: readonly Pick<ContextSkill, "name">[], text: string): string[] {
+  const stems = new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).map(wordStem));
+  return skills
+    .filter((skill) => {
+      const words = skill.name
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((word) => word.length > 1 && !SKILL_NAME_FILLER.has(word));
+      return words.some((word) => word.length >= 3) && words.every((word) => stems.has(wordStem(word)));
+    })
+    .map((skill) => skill.name);
+}
+
+/** What a task asks, for matching skills: the request, its change requests and the change a code review reviews. */
+function requestText(task: Task): string {
+  const pullRequest = task.review?.target.pullRequest;
+  return [
+    task.title,
+    task.description,
+    ...(task.changeRequests ?? []).map((request) => request.text),
+    task.review ? task.review.target.headRef.replace(/^refs\/(heads|pull)\//, "") : "",
+    pullRequest?.title ?? "",
+    truncate(pullRequest?.body ?? "", 4000),
+  ].join("\n");
+}
+
+/**
+ * Repository skills a sub-agent must load for its task: the manager's choice for its stage (or its code review), those
+ * the request names, and those the repository's profile for its role uses. The planner chooses them; it has none.
+ */
+export function requiredRepoSkills(task: Task, role: AgentRole, stage: StageKind | undefined, profileSkills: readonly string[] = []): ContextSkill[] {
+  const skills = (task.context?.skills ?? []).filter((skill) => skill.source === "repo");
+  if (role === "planner" || !skills.length) return [];
+  const chosen = isCodeReviewRole(role) ? (task.plan?.review?.skills ?? []) : stage ? (task.plan?.skills?.[stage] ?? []) : [];
+  const names = new Set([...chosen, ...profileSkills, ...skillsNamedIn(skills, requestText(task))].map((name) => name.toLowerCase()));
+  const required: ContextSkill[] = [];
+  for (const skill of skills) {
+    if (names.has(skill.name.toLowerCase()) && !required.some((other) => other.name === skill.name)) required.push(skill);
+  }
+  return required;
 }
 
 /** Instruction files the Copilot runtime loads by itself (from the root of the agent's worktree). */
@@ -463,7 +526,8 @@ export function isScopedInstructionPath(file: string): boolean {
   return SCOPED_INSTRUCTIONS.test(file);
 }
 
-const ALL_ROLES = Object.keys(ROLE_SKILLS) as AgentRole[];
+/** Roles a repository can give its agent profiles to (the retrospective agent follows the hub's retro skill only). */
+const ALL_ROLES = (Object.keys(ROLE_SKILLS) as AgentRole[]).filter((role) => role !== "retro");
 const CODE_REVIEWERS: AgentRole[] = ["code-reviewer", "lead-reviewer", "peer-reviewer"];
 
 /** Names accepted in `metadata: { agent-hub-roles: ... }`: role ids, role labels and a few groups. */
@@ -524,6 +588,7 @@ const ROLE_PROFILE_KINDS: Record<AgentRole, ProfileKind[]> = {
   fixer: ["test-fixer", "tester"],
   "lead-reviewer": ["code-reviewer"],
   "peer-reviewer": ["code-reviewer"],
+  retro: [],
 };
 
 /** Profile names that are exactly a kind (its words joined with "-"; "agent" and "copilot" are dropped). */

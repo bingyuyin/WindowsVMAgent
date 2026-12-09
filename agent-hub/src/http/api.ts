@@ -264,6 +264,16 @@ export function createApiRouter(deps: ApiDeps): Router {
   router.post("/api/tasks/:id/review/publish", ({ params }) => runner.publishReviewComments(params.id!));
   router.get("/api/tasks/:id/review/markdown", ({ params }) => runner.reviewAsMarkdown(params.id!));
 
+  // ---- Retrospective: proposals for the agents' environment, for the user to triage -----------
+  router.post("/api/tasks/:id/retro", ({ params, body }) => runner.startRetro(params.id!, { model: body.model }));
+  router.post("/api/tasks/:id/retro/cancel", ({ params }) => runner.cancelRetro(params.id!));
+  router.get("/api/tasks/:id/retro/markdown", ({ params }) => runner.retroAsMarkdown(params.id!));
+  router.patch("/api/tasks/:id/retro/candidates/:candidateId", ({ params, body }) => runner.decideRetro(params.id!, params.candidateId!, body.decision));
+  router.post("/api/tasks/:id/retro/candidates/:candidateId/todo", ({ params }) => {
+    const todo = todos.create(runner.retroTodo(params.id!, params.candidateId!));
+    return { task: runner.linkRetroTodo(params.id!, params.candidateId!, todo.id), todo };
+  });
+
   const documentRound = (url: URL) => {
     const round = Number(url.searchParams.get("round"));
     return Number.isInteger(round) && round > 0 ? round : undefined;

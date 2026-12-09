@@ -24,6 +24,7 @@ import {
   git,
   githubPullRequest,
   hang,
+  loadSkill,
   steps,
   submitFinal,
   submitFindings,
@@ -31,6 +32,7 @@ import {
   submitReview,
   submitSignoff,
   submitWork,
+  viewFile,
   waitFor,
   writeFile,
   type Harness,
@@ -143,6 +145,43 @@ describe("code review tasks", () => {
       assert.equal(task.push, undefined);
       await assert.rejects(Promise.resolve().then(() => h.runner.retry(task.id)), /This code review is finished/);
       assert.throws(() => h.runner.requestChanges(task.id, { request: "More", stage: "coding" }), /A code review has no stages: its reviewers revise the review/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("the reviewers load the repository skills the reviewed change calls for before their findings count", async () => {
+    const review = agreeingReview();
+    const [leadFindings, ...leadRest] = review["lead-reviewer"];
+    const [peerFindings, ...peerRest] = review["peer-reviewer"];
+    const h = createHarness(
+      {
+        "lead-reviewer": [steps(loadSkill("release-notes"), leadFindings!), ...leadRest],
+        "peer-reviewer": [
+          steps(
+            async (spec) => {
+              await assert.rejects(Promise.resolve(peerFindings!(spec, "")), /^Error: Not accepted yet: this task requires the repository skill `release-notes`.* then call `submit_findings` again\.$/);
+            },
+            viewFile(".github/skills/release-notes/SKILL.md"),
+            peerFindings!,
+          ),
+          ...peerRest,
+        ],
+      },
+      { files: { ".github/skills/release-notes/SKILL.md": "---\nname: release-notes\ndescription: How we write release notes\n---\nBody\n" } },
+    );
+    try {
+      featureBranch(h, "feature/release-notes", { "greet.js": GREET });
+      const created = await h.runner.submit({ description: "", kind: "review", repoId: "sample", reviewTarget: "feature/release-notes" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed", String(task.error));
+      const agentOf = (role: string) => task.agents?.find((agent) => agent.role === role);
+      assert.deepEqual([agentOf("lead-reviewer")?.repoSkills, agentOf("lead-reviewer")?.loadedSkills], [["release-notes"], ["release-notes"]]);
+      assert.deepEqual([agentOf("peer-reviewer")?.repoSkills, agentOf("peer-reviewer")?.loadedSkills], [["release-notes"], ["release-notes"]]);
+      assert.match(h.driver.specsFor("lead-reviewer")[0]!.systemPrompt, /Repository skill for this task: load `release-notes`/);
+      const warnings = (await h.store.readEvents(task.id)).filter((event) => event.type === "warning").map((event) => event.text);
+      assert.deepEqual(warnings, ["Peer reviewer submitted without loading the repository skill release-notes; sent it back to load it first."]);
     } finally {
       h.cleanup();
     }

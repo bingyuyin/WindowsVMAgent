@@ -19,7 +19,9 @@ export type AgentRole =
   | "executor"
   | "fixer"
   | "lead-reviewer"
-  | "peer-reviewer";
+  | "peer-reviewer"
+  /** Looks back on a finished task when the user asks (Retrospective); never part of a task's run. */
+  | "retro";
 export type Phase =
   | "queued"
   | "preparing"
@@ -623,6 +625,13 @@ export interface AgentInfo {
   updatedAt?: string;
   /** Hub best-practice skills the agent was asked to load: its role's plus those for the repository's technologies. */
   skills?: string[];
+  /**
+   * Repository skills the agent must load for this task: the manager's choice for its stage, those the request names
+   * and those its profile uses. The hub sends back a submission made without them once.
+   */
+  repoSkills?: string[];
+  /** Skills the agent loaded in its current session (with the skill tool, or by reading the skill's SKILL.md). */
+  loadedSkills?: string[];
   /** The repository's custom agent profiles the agent follows (its role's, from .github/agents or .claude/agents). */
   profiles?: Array<{ name: string; path: string }>;
   /** How often the manager had to recover this agent (interrupted or restarted a stuck or failed turn). */
@@ -710,6 +719,8 @@ export interface TaskPlan {
   instructions: Partial<Record<StageKind, string>>;
   /** What the manager learned about the repository while planning; every sub-agent starts with it. */
   briefing?: string;
+  /** Repository skills each stage's agents must load for this request (names from `RepoContext.skills`). */
+  skills?: Partial<Record<StageKind, string[]>>;
   /** The request is to review an existing change: the manager assigned the two code reviewers instead of stages. */
   review?: PlannedReview;
   /** The manager assigned the team itself, without its planner: the request names the change to review and asks for nothing else. */
@@ -727,6 +738,8 @@ export interface PlannedReview {
   base?: string;
   /** The planner's assignment for the reviewers: what to focus on (the request itself is always shown to them). */
   instructions?: string;
+  /** Repository skills the reviewers must load for this review. */
+  skills?: string[];
 }
 
 /** Last attempt to push the task branch to the repository's remote. */
@@ -963,6 +976,107 @@ export interface Task {
    * branch under another id. Without it, the identity is this task's own `<id>@<createdAt>`.
    */
   syncId?: string;
+  /** The latest retrospective of the task: what could improve the agents' environment, for the user to triage. */
+  retro?: TaskRetro;
+}
+
+// ---- Retrospectives --------------------------------------------------------------------------------
+
+export type RetroStatus = "running" | "done" | "failed" | "cancelled";
+export type RetroSeverity = "high" | "medium" | "low";
+/** Where the friction was: finding things, checks, review standards, always-loaded text, tools, rules without effect, missing access. */
+export type RetroCategory = "navigation" | "checks" | "standards" | "always-loaded" | "tool-economy" | "no-op" | "info-access";
+/** What the proposal changes: the repository's agent setup, its CI checks, or Agent Hub itself. */
+export type RetroTarget = "repo" | "ci" | "hub";
+export type RetroFixType = "check" | "rule" | "pointer" | "delete" | "access" | "script";
+export type RetroDecision = "accepted" | "rejected" | "deferred";
+
+export const RETRO_SEVERITIES: readonly RetroSeverity[] = ["high", "medium", "low"];
+export const RETRO_CATEGORIES: readonly RetroCategory[] = ["navigation", "checks", "standards", "always-loaded", "tool-economy", "no-op", "info-access"];
+export const RETRO_TARGETS: readonly RetroTarget[] = ["repo", "ci", "hub"];
+export const RETRO_FIX_TYPES: readonly RetroFixType[] = ["check", "rule", "pointer", "delete", "access", "script"];
+export const RETRO_DECISIONS: readonly RetroDecision[] = ["accepted", "rejected", "deferred"];
+
+/** What a proposal is based on: an event of the task's timeline (by number), a stage round or a review comment. */
+export interface RetroEvidenceRef {
+  role?: AgentRole;
+  /** Event number in the task's timeline. */
+  seq?: number;
+  note: string;
+}
+
+/** One proposed change to the agents' environment. */
+export interface RetroCandidate {
+  /** R1, R2, ... in order of severity. */
+  id: string;
+  severity: RetroSeverity;
+  category: RetroCategory;
+  target: RetroTarget;
+  fixType: RetroFixType;
+  /** The file to change or create (repository- or hub-relative). */
+  artifact: string;
+  title: string;
+  proposal: string;
+  evidence: RetroEvidenceRef[];
+  expectedEffect: string;
+  /** Net change in lines of steering text (negative: it shrinks). */
+  netLines?: number;
+  /** An existing rule, check or proposal it duplicates. */
+  dedupe?: string;
+  /** The user's triage. */
+  decision?: RetroDecision;
+  decidedAt?: string;
+  /** The to-do the user made of it. */
+  todoId?: string;
+}
+
+/** Numbers the hub computed from the task's record and timeline (no model involved). */
+export interface RetroMetrics {
+  attempts: number;
+  minutes?: number;
+  /** Author rounds across the stages (code reviews: discussion rounds). */
+  rounds: number;
+  /** Reviews that asked for changes, and the comments of every review. */
+  changesRequested: number;
+  reviewComments: number;
+  testRuns: number;
+  /** Times failing unit tests went back to a coding agent before the review. */
+  unitTestFixes: number;
+  toolCalls: number;
+  failedToolCalls: number;
+  /** Stuck or failed turns the manager recovered, and the warnings and errors on the timeline. */
+  recoveries: number;
+  warnings: number;
+  errors: number;
+  tokens: number;
+  premiumRequests: number;
+  changeRequests: number;
+  /** Secrets, identifiers and personal data the hub removed from the excerpts. */
+  redactions: number;
+  agents: Array<{ role: AgentRole; turns: number; toolCalls: number; failedToolCalls: number; recoveries: number; tokens: number }>;
+}
+
+/** A retrospective of a finished task: a separate agent reads the hub's sanitized evidence and proposes changes. */
+export interface TaskRetro {
+  status: RetroStatus;
+  model: string;
+  startedAt: string;
+  finishedAt?: string;
+  /** The repository commit the retro agent read (the task's base). */
+  sha: string;
+  /** The retro agent's Copilot session, deleted when the retrospective ends (or, after a hub stop, once the hub can). */
+  sessionId?: string;
+  /** What the retro agent is doing right now. */
+  activity?: string;
+  metrics?: RetroMetrics;
+  /** Evidence the hub withheld (it could not make it safe) or could not find. */
+  gaps: string[];
+  /** The agent's assessment of the run. */
+  summary?: string;
+  candidates: RetroCandidate[];
+  toolCalls: number;
+  usage: Usage;
+  error?: string;
 }
 
 export type TaskEventType =
@@ -1149,6 +1263,7 @@ export const ROLE_LABELS: Record<AgentRole, string> = {
   fixer: "Test fixer",
   "lead-reviewer": "Lead reviewer",
   "peer-reviewer": "Peer reviewer",
+  retro: "Retrospective agent",
 };
 
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ["queued", "running", "needs-input"];

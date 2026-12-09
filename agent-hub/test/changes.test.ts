@@ -723,6 +723,24 @@ describe("change requests re-planned by the manager: the rules", () => {
     ]);
     assert.equal(task.stages[1]!.rounds.at(-1)?.review?.by, "user", "the re-added stage revises its work for the request");
   });
+
+  test("a change plan names the repository skills of the stages it changes: each replaces that stage's list", () => {
+    const skill = (name: string) => ({ name, description: "", path: `.github/skills/${name}/SKILL.md`, source: "repo" as const });
+    const task = fakeTask({
+      kind: "auto",
+      plan: { stages: ["coding"], rationale: "r", instructions: { coding: "C" }, skills: { coding: ["rust-migration"] }, plannedAt: at(0) },
+      stages: [stage("coding", "approved", true)],
+      context: { instructions: [], guides: [], designDocs: [], skills: [skill("rust-migration"), skill("release-notes")], skillRoots: [".github/skills"], validation: [], stack: [], discoveredAt: at(0) },
+    });
+    const input = { stages: ["coding", "document"], change_stage: "coding", instructions: { document: "Write the release notes" }, rationale: "Docs too" };
+    assert.throws(() => normalizeChangePlan({ ...input, skills: { document: ["changelog"] } }, task), /skills\.document: 'changelog' is not one of the repository's skills \(rust-migration, release-notes\)/);
+    const decision = normalizeChangePlan({ ...input, skills: { Docs: ["Release-Notes"], coding: [], testing: ["rust-migration"] } }, task);
+    assert.deepEqual(decision.skills, { document: ["release-notes"], coding: [] });
+    applyChangePlan(task, [request("U1")], decision, at(9));
+    assert.deepEqual(task.plan?.skills, { document: ["release-notes"] }, "an empty list clears the stage's skills");
+    applyChangePlan(task, [request("U2")], { ...normalizeChangePlan({ ...input, change_stage: "document" }, task) }, at(10));
+    assert.deepEqual(task.plan?.skills, { document: ["release-notes"] }, "stages the manager does not name keep theirs");
+  });
 });
 
 const at = (minute: number) => `2026-11-10T10:${String(minute).padStart(2, "0")}:00.000Z`;

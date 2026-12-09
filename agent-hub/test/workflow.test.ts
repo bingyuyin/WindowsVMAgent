@@ -28,6 +28,8 @@ import {
   designPathFrom,
   git,
   hang,
+  invokeSkill,
+  loadSkill,
   PASSING_UNIT_TESTS,
   steps,
   submitReview,
@@ -36,6 +38,7 @@ import {
   submitTests,
   submitWork,
   TEMPLATES_DIR,
+  viewFile,
   waitFor,
   writeFile,
   type Step,
@@ -680,6 +683,11 @@ describe("isolation between tasks on one repository", () => {
 });
 
 describe("repository context", () => {
+  const REPO_SKILLS = {
+    ".github/skills/rust-migration/SKILL.md": "---\nname: rust-migration\ndescription: How to migrate a C# component to Rust\n---\nKeep the FFI layer thin.\n",
+    ".github/skills/release-notes/SKILL.md": "---\nname: release-notes\ndescription: Write release notes for every change\n---\nBody\n",
+  };
+
   test("discovers repo guidance and hands it to agents together with the hub skills", async () => {
     const skillsDir = path.resolve("skills");
     const h = createHarness(
@@ -739,7 +747,7 @@ describe("repository context", () => {
   test("each role follows the repository's agent profile for it, and reviewers its code review instructions", async () => {
     const h = createHarness(
       {
-        coder: [steps(writeFile("f.ts", "export {};\n"), submitWork("f"))],
+        coder: [steps(writeFile("f.ts", "export {};\n"), loadSkill("api-style"), submitWork("f"))],
         "code-reviewer": [submitReview("approve")],
       },
       {
@@ -822,6 +830,124 @@ describe("repository context", () => {
       assert.deepEqual(profilesOf("coder"), [{ name: "coder", path: coderProfile }]);
       assert.deepEqual(profilesOf("code-reviewer"), [{ name: "security-reviewer", path: reviewerProfile }]);
       assert.ok(h.store.recentComm({ taskId: task.id }).some((comm) => comm.to === "coder" && /follows the repository's coder agent profile/.test(comm.text)));
+      // The skills a profile uses are required of the agents that follow it.
+      assert.match(coder!.systemPrompt, /Repository skill for this task: load `api-style` with the skill tool before you start \(or open `\.agents\/skills\/api-style\/SKILL\.md` with the view tool\)/);
+      const coderInfo = task.agents?.find((agent) => agent.role === "coder");
+      assert.deepEqual([coderInfo?.repoSkills, coderInfo?.loadedSkills], [["api-style"], ["api-style"]]);
+      assert.equal(task.agents?.find((agent) => agent.role === "code-reviewer")?.repoSkills, undefined);
+      assert.doesNotMatch(reviewer!.systemPrompt, /Repository skills? for this task/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("agents must load the repository skills the request names: a submission without them goes back once", async () => {
+    const h = createHarness(
+      {
+        coder: [
+          steps(
+            writeFile("parser.rs", "fn main() {}\n"),
+            (spec) => {
+              // Neither a skill a sub-agent of the coder loads nor a load that failed counts.
+              spec.observer.onToolStart({ id: "sub-1", name: "skill", label: "skill", subAgent: true, skill: "rust-migration" });
+              spec.observer.onToolDone({ id: "sub-1", name: "skill", success: true });
+              spec.observer.onToolStart({ id: "bad-1", name: "skill", label: "skill", subAgent: false, skill: "rust-migration" });
+              spec.observer.onToolDone({ id: "bad-1", name: "skill", success: false, error: "failed" });
+            },
+            async (spec) => {
+              await assert.rejects(
+                Promise.resolve(submitWork("migrated")(spec, "")),
+                /^Error: Not accepted yet: this task requires the repository skill `rust-migration` and you have not loaded it\. Load it with the skill tool \(or open `\.github\/skills\/rust-migration\/SKILL\.md` with the view tool\)/,
+              );
+            },
+            loadSkill("release-notes"),
+            loadSkill("Rust-Migration"),
+            submitWork("migrated"),
+          ),
+        ],
+        "code-reviewer": [steps(viewFile(".github/skills/rust-migration/SKILL.md"), submitReview("approve"))],
+      },
+      { files: REPO_SKILLS },
+    );
+    try {
+      const created = await h.runner.submit({ title: "Parser", description: "Migrate the config parser to Rust", kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed");
+      const [coder] = h.driver.specsFor("coder");
+      assert.match(
+        coder!.systemPrompt,
+        /- Repository skill for this task: load `rust-migration` with the skill tool before you start \(or open `\.github\/skills\/rust-migration\/SKILL\.md` with the view tool\) and follow it\..* The hub checks that you loaded it before it accepts your result\./,
+      );
+      assert.doesNotMatch(coder!.systemPrompt, /load `release-notes`/);
+      assert.match(h.driver.prompts.coder![0]!, /Repository skills \(load the ones that apply to your work with the skill tool before you start, besides any your rules require\):\n  - `release-notes`/);
+      const agentOf = (role: string) => task.agents?.find((agent) => agent.role === role);
+      assert.deepEqual([agentOf("coder")?.repoSkills, agentOf("coder")?.loadedSkills], [["rust-migration"], ["release-notes", "rust-migration"]]);
+      assert.deepEqual([agentOf("code-reviewer")?.repoSkills, agentOf("code-reviewer")?.loadedSkills], [["rust-migration"], ["rust-migration"]], "reading the SKILL.md loads it too");
+      const warnings = (await h.store.readEvents(task.id)).filter((event) => event.type === "warning").map((event) => event.text);
+      assert.deepEqual(warnings, ["Coder submitted without loading the repository skill rust-migration; sent it back to load it first."]);
+      const comms = h.store.recentComm({ taskId: task.id });
+      assert.ok(comms.some((comm) => comm.to === "coder" && comm.kind === "nudge" && /^Load the repository skill rust-migration, check your work against it/.test(comm.text)));
+      assert.ok(comms.some((comm) => comm.to === "coder" && comm.kind === "spawn" && /; repository skills it must load: rust-migration/.test(comm.text)));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("the manager names the repository skills each team must load; a second submission without them is accepted with a warning", async () => {
+    const plan = { stages: ["coding"], rationale: "A code change", instructions: { coding: "Tidy the logging" }, briefing: "log.js holds the logger" };
+    const h = createHarness(
+      {
+        planner: [
+          async (spec) => {
+            if (spec.submit.kind !== "plan") throw new Error("the planner submits plans");
+            await assert.rejects(
+              Promise.resolve(spec.submit.onSubmit({ ...plan, skills: { coding: ["rust-best-practices"] } } as never)),
+              /skills\.coding: 'rust-best-practices' is not one of the repository's skills \(release-notes, rust-migration\)/,
+            );
+            await spec.submit.onSubmit({ ...plan, skills: { coding: ["Release-Notes"], testing: ["rust-migration"] } } as never);
+          },
+        ],
+        coder: [
+          steps(
+            writeFile("log.js", "// tidy\n"),
+            async (spec) => {
+              await assert.rejects(Promise.resolve(submitWork("tidied")(spec, "")), /requires the repository skill `release-notes`/);
+            },
+            submitWork("tidied"),
+          ),
+        ],
+        "code-reviewer": [
+          steps(
+            async (spec) => {
+              await assert.rejects(Promise.resolve(submitReview("approve")(spec, "")), /then call `submit_review` again\.$/);
+            },
+            invokeSkill("Release-Notes"),
+            submitReview("approve"),
+          ),
+        ],
+      },
+      { files: REPO_SKILLS },
+    );
+    try {
+      const created = await h.runner.submit({ description: "Tidy up the logging", kind: "auto", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed");
+      assert.deepEqual(task.plan?.skills, { coding: ["release-notes"] }, "names are the repository's; stages the plan has not are ignored");
+      const plannerPrompt = h.driver.prompts.planner![0]!;
+      assert.match(plannerPrompt, /Repository skills \(in `submit_plan`, name in `skills` the ones each team's agents must load for this request\):/);
+      assert.match(plannerPrompt, /The repository has its own skills \(listed above\)\. Read the description of each one and name in `skills`/);
+      assert.match(h.driver.specsFor("coder")[0]!.systemPrompt, /Repository skill for this task: load `release-notes`/);
+      const agentOf = (role: string) => task.agents?.find((agent) => agent.role === role);
+      assert.deepEqual([agentOf("coder")?.repoSkills, agentOf("coder")?.loadedSkills], [["release-notes"], undefined]);
+      assert.deepEqual(agentOf("code-reviewer")?.loadedSkills, ["release-notes"]);
+      const warnings = (await h.store.readEvents(task.id)).filter((event) => event.type === "warning").map((event) => event.text);
+      assert.deepEqual(warnings, [
+        "Coder submitted without loading the repository skill release-notes; sent it back to load it first.",
+        "Coder still did not load the repository skill release-notes; accepted its submission anyway.",
+        "Code reviewer submitted without loading the repository skill release-notes; sent it back to load it first.",
+      ]);
     } finally {
       h.cleanup();
     }

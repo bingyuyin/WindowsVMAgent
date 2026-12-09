@@ -21,7 +21,8 @@ to the commit under review/test), and every task has its own branches and worktr
 can run on the same repository at the same time** without touching your checkout. Every sub-agent starts
 with the repository's context already set up: its own guidance (instruction files, the repository's
 custom agent profile for its role, guides, CI pipelines, design docs, skills, prompt files, build/test
-commands), the manager's briefing on the repository (Auto tasks), and the
+commands), the manager's briefing on the repository (Auto tasks), the repository skills its task requires
+([checked](#repository-agents-and-instructions) before its work is accepted), and the
 hub's best-practice skills for its role and for the technologies the repository uses (TypeScript/Node.js,
 .NET, Python, Go, Rust, Java/Kotlin, PowerShell, C/C++). Design and document deliverables are
 **light-themed HTML pages** with Mermaid diagrams, rendered in the UI.
@@ -38,7 +39,9 @@ before it changes anything. The
 of the manager, the tasks and their sub-agents, and the manager's conversation with them. Everything
 (settings, repositories, to-dos, chats, each task's last state and history) is saved on local disk and survives restarts.
 **Settings → Data sync** pushes the tasks, to-dos and manager log to a `task_data/<name>` branch of a
-repository's remote and loads them on another machine (merge or replace).
+repository's remote and loads them on another machine (merge or replace). When a task has finished, its
+[**Retrospective**](#retrospective-improving-the-agents-environment) has an agent look back on the run
+(from sanitized evidence) and propose changes to the repository's agent setup, its CI and the hub itself.
 
 ## Quick start
 
@@ -690,7 +693,8 @@ commit (for a code review, at the change's head, as Copilot code review does):
        (`disable-model-invocation: true`) are used only when assigned.
 
   The hub keeps the task's models and its own permissions. A profile's `model`, `tools` and `mcp-servers`
-  are not applied; the agent is told to load the skills the profile names.
+  are not applied; the repository skills the profile names (`skills`) are required of the agents that
+  follow it (see below).
 - **Instruction files** load the way Copilot loads them for its coding agent. Path-specific files apply
   to the files they name (`applyTo`, or `paths` in `.claude/rules`). The hub honors `excludeAgent` by
   role:
@@ -699,7 +703,25 @@ commit (for a code review, at the change's head, as Copilot code review does):
   - Files with `excludeAgent: "code-review"` are unloaded for the reviewers, who are also told to ignore
     them.
 - **Repository skills** (`.github/skills`, `.agents/skills`, `.claude/skills`, plus `.copilot/skills`
-  and `skills`) are available to every agent.
+  and `skills`) are available to every agent, listed with their descriptions. The ones a task needs are
+  required:
+  - **Which ones.** The manager's planner names them for each team in its plan (`skills`, e.g.
+    `rust-migration` for a migration's coding team, or `skills.review` for a code review), and again
+    when it re-plans for a change request. On top of that, a skill is required when the request, its
+    change requests or the reviewed change name every meaningful word of the skill's name, each as a
+    whole word in any inflection ("Migrate the parser to Rust" requires `rust-migration`, and
+    `rust-best-practices` applies to any Rust work; "JavaScript" does not name `java`, nor "author"
+    `auth`, and names of short words only, such as `go`, never match), and so are the skills of the
+    agent profile a role follows.
+  - **Loading them.** Each agent's instructions name its required skills: load them with the skill tool
+    (or open their `SKILL.md` with the view tool) before starting; they take precedence over the hub's
+    general skills.
+  - **Checked.** The hub follows what each agent session loads. An agent that submits its work, review,
+    test results or findings without its required skills gets the submission back once, to load them
+    and check its work against them; a second submission without them is accepted, with a warning on
+    the timeline. A fresh session (after a recovery) must load them again.
+  - The plan card shows the skills the manager required per team. Each agent card lists its **Repo
+    skills** (a dashed chip: required but not loaded) and marks every skill it loaded with ✓.
 - **Prompt files** (`.github/prompts/*.prompt.md`) are listed so that agents read one when their work
   matches it.
 - **Copilot setup steps** (`.github/workflows/copilot-setup-steps.yml`) are pointed out to the planner
@@ -748,6 +770,51 @@ Each agent is asked to load its skills at the start; hub skills that don't apply
 its session. The Context tab lists the technology skills and each agent card the skills it got. Edit the
 `SKILL.md` files to tune your team's standards.
 
+## Retrospective: improving the agents' environment
+
+When a task has finished, **🔍 Retrospective** (on the task page, or its **Retrospective** tab) looks back
+on how its agents worked and proposes changes to their *environment* - the files, checks and tools that
+steer them - so that the next task runs with less friction. It follows the hybrid, hub-first design of
+T-041 and never runs on its own: only this action starts it.
+
+1. **Evidence, without a model.** The hub computes the run's numbers from the task's record and
+   timeline - rounds and verdicts per stage, review comments, unit-test fix loops, test runs, tool calls
+   per agent (failed ones, the same file viewed again and again, repeated commands, calls before the
+   first edit), recoveries, warnings, questions to the user, the skills each agent was required to load
+   and did load, tokens - and keeps short excerpts with their event numbers. Excerpts pass a sanitizer
+   first: secrets (values under any key that names one - in assignments, JSON (also written inside a
+   string, with escaped or doubled quotes), environment variables and command-line flags -, Bearer and
+   Basic credentials, credentials and query strings in URLs such as SAS tokens, JWTs, GitHub, Slack, npm,
+   OpenAI-style, Google and AWS keys, generated keys), GUIDs, e-mail and IP addresses and user names in
+   home paths are replaced, and an excerpt holding a private key is withheld and reported as a gap.
+2. **A confined agent.** A retrospective agent, on the model you pick, gets only that bundle, a plain
+   copy of the repository's files at the commit the task started from (no git history: other branches,
+   such as a Data sync branch, hold the hub's raw task data), the hub's skills and its agent prompts
+   (`src/agents`, README). It reads with the view, grep and glob tools only: the hub gives it no shell,
+   web or MCP tools and refuses any read that reaches elsewhere - the hub's task data, the agents'
+   session logs, other folders. Its skill folders are the ones in the copy, whatever a task's record
+   (perhaps loaded by Data sync) says. It follows the hub's retro skill, [`manual-skills/retro`](manual-skills/retro/SKILL.md),
+   which lives outside `skills/` so that no task agent can load it, and a repository's own retro
+   routing map when there is one (a skill named `agent-retro`, or `docs/agent-retro/SKILL.md`).
+3. **Ranked proposals.** It looks for friction in seven categories (navigation, automated checks, coding
+   standards, always-loaded text, tool economy, rules without effect, information access) and submits
+   proposals, each with its target (the repository's agent setup, its CI, or Agent Hub), fix type
+   (prefer a check to a rule), the file to change, the change, its evidence (event numbers, rounds,
+   comment IDs) and expected effect. Evidence must cite events of the task; deleting a rule needs proof
+   that it had no effect.
+4. **You triage.** The tab shows the summary, the run in numbers, what the hub withheld, and the
+   proposals grouped by target, most severe first. **Accept**, **Defer** or **Reject** each; **Add to
+   to-do list** makes a to-do of it (for the task's repository, or for none when it improves Agent Hub)
+   and accepts it. **Copy as Markdown** exports it, and chats about the task can discuss it. **Run
+   again** replaces it.
+
+A retrospective runs alongside other tasks, keeps the task busy (it cannot be deleted or replaced by
+Data sync meanwhile) and can be stopped. Its session and copy are removed when it ends. One the hub
+stopped in the middle is marked failed (run it again); the hub removes its copy at the next start.
+A session the runtime could not delete (it was not running) stays on record and is deleted once the
+runtime is signed in again. Proposals loaded by Data sync keep their links to the to-dos that came
+along, under the ids those to-dos get here.
+
 ## Sign-in options
 
 | Option | How |
@@ -783,6 +850,9 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
 - **Repository customizations are instructions only**: a custom agent profile cannot change an agent's
   model, tools, permissions or MCP servers. The hub reads profiles and instruction files only inside the
   agent's worktree and ignores links that lead outside it.
+- **The retrospective agent is confined**: it has no shell, web or MCP tools, and reads only its copy of
+  the repository's files (without git history), the hub's skills and agent prompts and its own session
+  folder. The task data it sees is the hub's sanitized evidence.
 - **Live chats** work in the folder you pick, which is your own checkout.
   - Reads in it are free, and so are reads of the material of the chat's task (in the chat's own folder).
   - Every file change and every command that can change something waits for your approval, unless you
@@ -839,7 +909,7 @@ data/
   todos.json                 the to-do list (open to-dos, and sent ones with their task)
   manager-log.jsonl          manager <-> sub-agent messages (Agents view; rotated at 8 MB)
   manager-log.1.jsonl        the log's previous part after rotation
-  tasks/<id>/task.json       last known state of the task (stages, rounds, comments, agents, result, change requests, push, pull request; for code reviews the target, the discussion, the final review, your edits and what was published)
+  tasks/<id>/task.json       last known state of the task (stages, rounds, comments, agents, result, change requests, push, pull request, its retrospective; for code reviews the target, the discussion, the final review, your edits and what was published)
   tasks/<id>/events.jsonl    timeline (append-only)
   tasks/<id>/doc-rN.html     design/document snapshot for round N (.md for Markdown documents; doc-rN-K.* for further documents)
   backups/<time>-before-<branch>/ the to-do list, counters, manager log and task folders as they were before a data branch replaced them
@@ -851,6 +921,7 @@ data/
   worktrees/<id>/review-peer/ code review tasks: the peer reviewer's worktree
   worktrees/<id>/run/        test executor worktree, detached at the commit under test
   worktrees/<id>/tmp/        temp folder of the manager's unit test runs (emptied before each run)
+  worktrees/retro/<id>-<n>/  a retrospective's plain copy of the repository's files (removed when it ends)
   repos/                     repositories cloned from a URL
   copilot-home/              Copilot runtime home
 ```
@@ -925,6 +996,10 @@ test output. Use a private repository.
 | `PUT /api/tasks/:id/review/summary` | Code review: the review's text (`body`) and, before publishing, its kind (`event`: `COMMENT`, `REQUEST_CHANGES`, `APPROVE`) |
 | `GET /api/tasks/:id/review/publish` · `POST /api/tasks/:id/review/publish` | Code review: whether and where it can be published (and pending changes) / publish it or its updates |
 | `GET /api/tasks/:id/review/markdown` | Code review as Markdown |
+| `POST /api/tasks/:id/retro` · `POST /api/tasks/:id/retro/cancel` | Start a retrospective of a finished task (optional `model`; it replaces the last one) / stop it |
+| `PATCH /api/tasks/:id/retro/candidates/:candidateId` | Triage a proposal (`decision`: `accepted`, `deferred`, `rejected`, or `null` to undo) |
+| `POST /api/tasks/:id/retro/candidates/:candidateId/todo` | Make a to-do of a proposal (for the task's repository, or none for Agent Hub's own) and accept it; returns `{ task, todo }` |
+| `GET /api/tasks/:id/retro/markdown` | The retrospective as Markdown |
 | `GET /api/agents/overview?taskId=&limit=` | Manager state and its recent messages with sub-agents |
 | `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask`, `read-only` or `allow-all`, optional `taskId`: the task to answer from, `text`: the first message); change its `title`, `model`, `access` (`allow-all` also allows the requests waiting for the user), `allowed` (`{ edits, commands }`) or `taskId` (`null` for none); delete it |
 | `POST /api/chats/:id/messages` · `POST /api/chats/:id/stop` | Send a message (`text`; `409` while the agent answers) / stop the answer |
@@ -942,7 +1017,7 @@ answers `409` with `reload: true` (the page is out of date). Scripts that send n
 ## Development
 
 ```powershell
-npm test             # node:test – workflow engine (scripted agents + real git), planning, unit-test gate, test execution, code review (discussion, curation, publishing), documents, to-do list, live chat, data sync, concurrency and isolation between tasks, manager log, stuck-agent recovery, skills, storage, policy
+npm test             # node:test – workflow engine (scripted agents + real git), planning, unit-test gate, test execution, code review (discussion, curation, publishing), documents, to-do list, live chat, data sync, retrospectives (evidence, sanitizer, confinement), concurrency and isolation between tasks, manager log, stuck-agent recovery, skills, storage, policy
 npm run typecheck    # tsc for src and tests
 npm run dev          # restart on file changes
 ```
@@ -954,17 +1029,19 @@ src/
   agents/                 driver interface, Copilot SDK driver and chat sessions, prompts, submit tools, permission policies (sub-agents, chats)
   workflow/               runner (manager: queue, workspaces, monitoring, resume, review curation), engine (planning, sub-agent loops, unit-test gate, code review discussion, stuck-agent recovery), validation
   review/                 code review: targets (pull requests, branches), the reviewers' discussion rules, publishing (diff anchoring, GitHub CLI)
+  retro/                  retrospectives: evidence extraction and sanitizing, the retro agent's prompts and run, proposals and their triage
   http/                   dependency-free router, SSE, API routes, sandboxed document viewer
   build.ts                the hub's version, git commit and UI fingerprint (outdated pages are detected)
   chat.ts                 live chats: sessions (resumed after restarts), streaming, approvals, task context
   taskContext.ts          a task as a chat's context: its overview and the material the agent reads
-  context.ts              repository context discovery and hub skills
+  context.ts              repository context discovery, hub skills and the repository skills a task requires
   docs.ts                 HTML document templates, validation and viewer preparation
   git.ts                  task/agent workspaces: branches, worktrees, fast-forward, diffs
   shell.ts                runs unit test commands in the agents' shell (timeouts, stops silent runs and leftover processes)
   store.ts                local-disk persistence (per-entity JSON files, logs, migration)
   repos.ts
 skills/                   bundled best-practice skills (SKILL.md)
+manual-skills/            skills only an explicit hub action loads, never a task's agent (retro)
 templates/                light-themed HTML templates for design and document deliverables
 public/                   no-build UI (ES modules): sign-in, models, tasks, task detail, chat, agents, repos, settings
 test/                     node:test suites

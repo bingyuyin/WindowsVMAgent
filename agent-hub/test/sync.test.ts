@@ -199,6 +199,35 @@ describe("data sync", () => {
       const own = await h2.runner.submit({ kind: "coding", description: "Fix the login bug", repoId: "sample" });
       h2.runner.cancel(own.id);
       todos2.create({ description: "Plan the release" });
+      // A retrospective of T-001 runs there while its data is pushed; proposals of an earlier one became to-dos there.
+      const looked = source.h.store.getTask("T-001")!;
+      const proposal = (id: string, todoId: string) => ({
+        id,
+        severity: "low" as const,
+        category: "checks" as const,
+        target: "ci" as const,
+        fixType: "check" as const,
+        artifact: "ci.yml",
+        title: id,
+        proposal: "p",
+        evidence: [],
+        expectedEffect: "e",
+        decision: "accepted" as const,
+        todoId,
+      });
+      looked.retro = {
+        status: "running",
+        model: "m",
+        startedAt: new Date().toISOString(),
+        sha: looked.baseSha!,
+        sessionId: "devbox-retro",
+        activity: "Reading the evidence",
+        gaps: [],
+        candidates: [proposal("R1", "TD-001"), proposal("R2", "TD-099")],
+        toolCalls: 3,
+        usage: { inputTokens: 0, outputTokens: 0, premiumRequests: 0, modelCalls: 0 },
+      };
+      source.h.store.saveTask(looked);
       const pushed = await source.sync.push({ repoId: "sample", name: "devbox" });
       const before = checkoutState(h2);
 
@@ -247,6 +276,12 @@ describe("data sync", () => {
       assert.equal(done.workspaceRoot, undefined);
       assert.deepEqual(done.sessions, []);
       assert.ok(done.agents?.length && done.agents.every((agent) => agent.sessionId === undefined && agent.workspace === undefined));
+      assert.deepEqual([done.retro?.status, done.retro?.sessionId, done.retro?.activity, done.retro?.toolCalls], ["failed", undefined, undefined, 3], "nor does its retrospective run here");
+      assert.deepEqual(
+        done.retro?.candidates.map((item) => item.todoId),
+        ["TD-003", undefined],
+        "its proposals point at their to-dos under the ids they have here (or none, when the to-do did not come along)",
+      );
       assert.equal(await h2.store.readArtifact("T-003", "doc-r1.html"), "<p>Design, round 1</p>\r\n");
       const events = await h2.store.readEvents("T-003");
       const sourceEvents = JSON.parse(JSON.stringify(await source.h.store.readEvents("T-001")));

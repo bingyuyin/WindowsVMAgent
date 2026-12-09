@@ -179,6 +179,24 @@ export async function removeWorktree(root: string, worktreePath: string): Promis
   await git(root, ["worktree", "prune"], { allowFailure: true });
 }
 
+/**
+ * Writes the files of a commit into `dir`: a plain copy, not a checkout, so nothing in it leads to the repository's
+ * other branches or objects. A temporary index leaves the repository's own untouched; Git LFS files stay pointers and
+ * symbolic links become plain files holding their target, so no path in the copy leads out of it.
+ * A `.git` file that points nowhere makes git fail there rather than find a repository the folder sits in.
+ */
+export async function exportTree(repoPath: string, sha: string, dir: string): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true });
+  const env = { GIT_INDEX_FILE: `${dir}.index`, GIT_LFS_SKIP_SMUDGE: "1" };
+  try {
+    await git(repoPath, ["read-tree", sha], { env });
+    await git(repoPath, ["-c", "core.symlinks=false", "checkout-index", "--all", "--force", `--prefix=${dir.replace(/\\/g, "/")}/`], { env, timeoutMs: 30 * 60_000 });
+  } finally {
+    await fsp.rm(env.GIT_INDEX_FILE, { force: true });
+  }
+  await fsp.writeFile(path.join(dir, ".git"), "gitdir: no-repository\n");
+}
+
 export async function deleteBranch(root: string, branch: string): Promise<void> {
   await git(root, ["branch", "-D", branch], { allowFailure: true });
 }

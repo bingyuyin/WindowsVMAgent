@@ -48,12 +48,32 @@ export interface PlanSubmissionInput {
   instructions: Partial<Record<StageKind, string>>;
   /** What every sub-agent should know about the repository (absent in plans the hub derives itself). */
   briefing?: string;
+  /** Repository skills each stage's agents must load (a code review's are on `review`). */
+  skills?: Partial<Record<StageKind, string[]>>;
   /** A code review of an existing change instead of stages (`stages` is then empty). */
   review?: PlannedReview;
 }
 
 /** The tools of the two code review reviewers, one per step of their discussion. */
 export type CodeReviewTool = "submit_findings" | "submit_positions" | "submit_final_review" | "submit_signoff";
+
+/** Arguments of the `submit_retro` tool called by the retrospective agent. */
+export interface RetroSubmissionInput {
+  summary: string;
+  candidates: Array<{
+    severity: string;
+    category: string;
+    target: string;
+    fix_type: string;
+    artifact: string;
+    title: string;
+    proposal: string;
+    evidence: Array<{ agent?: string; event_seq?: number; note: string }>;
+    expected_effect: string;
+    net_lines?: number;
+    dedupe?: string;
+  }>;
+}
 
 /**
  * How an agent hands its structured result back to the workflow. `onSubmit` validates the
@@ -65,13 +85,19 @@ export type SubmitChannel =
   | { kind: "test"; onSubmit: (input: TestRunSubmissionInput) => void | Promise<void> }
   | { kind: "plan"; onSubmit: (input: PlanSubmissionInput) => void | Promise<void> }
   /** Code review reviewers: one tool per discussion step; the hub says which one each turn must call. */
-  | { kind: "code-review"; tools: readonly CodeReviewTool[]; onSubmit: (tool: CodeReviewTool, input: unknown) => void | Promise<void> };
+  | { kind: "code-review"; tools: readonly CodeReviewTool[]; onSubmit: (tool: CodeReviewTool, input: unknown) => void | Promise<void> }
+  /** The retrospective agent: its proposals for the agents' environment. */
+  | { kind: "retro"; onSubmit: (input: RetroSubmissionInput) => void | Promise<void> };
 
 export interface ToolStartInfo {
   id: string;
   name: string;
   label: string;
   subAgent: boolean;
+  /** The skill tool: the skill the agent loads. */
+  skill?: string;
+  /** A tool that reads a file: the file's absolute path. */
+  file?: string;
 }
 
 export interface ToolDoneInfo {
@@ -99,6 +125,8 @@ export interface AgentObserver {
   onInfo(message: string): void;
   /** Any session event (streaming, tool output, sub-agent work): the agent is alive. */
   onHeartbeat(): void;
+  /** The runtime loaded a skill into the agent's conversation (whatever tool loaded it). */
+  onSkill?(info: { name: string; path: string }): void;
 }
 
 export interface UserQuestion {
@@ -122,6 +150,13 @@ export interface AgentSpec {
   skillDirectories: string[];
   /** Hub skills that do not apply to this role. */
   disabledSkills: string[];
+  /** Further folders (or files) the agent may read, besides its worktree and the skill folders. */
+  readRoots?: string[];
+  /**
+   * The retrospective agent: it only reads files (its folder, the skill folders and `readRoots`) with the view, grep
+   * and glob tools - no shell, file changes, web, MCP or sub-agents; its scratch space is its own session folder.
+   */
+  confined?: boolean;
   /**
    * Repository instruction files (repo-relative) that do not apply to this role, which the runtime would load anyway:
    * for reviewers, those the repository excludes from code review.

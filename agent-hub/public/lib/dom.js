@@ -99,6 +99,7 @@ export const ROLE_LABELS = {
   fixer: "Test fixer",
   "lead-reviewer": "Lead reviewer",
   "peer-reviewer": "Peer reviewer",
+  retro: "Retrospective agent",
 };
 
 export const ROLE_ICONS = {
@@ -114,6 +115,7 @@ export const ROLE_ICONS = {
   fixer: "✚",
   "lead-reviewer": "◉",
   "peer-reviewer": "◎",
+  retro: "🔍",
 };
 
 export const ROLE_DESCRIPTIONS = {
@@ -129,6 +131,7 @@ export const ROLE_DESCRIPTIONS = {
   fixer: "Fixes test failures at the root cause on its own branch",
   "lead-reviewer": "Reviews the change, discusses the peer reviewer's findings and writes the final review",
   "peer-reviewer": "Reviews the change on its own model, discusses the findings and signs off on the final review",
+  retro: "Looks back on a finished task when you ask, and proposes changes to the agents' environment",
 };
 
 /** Hub best-practice skills each role is asked to apply (mirrors the server's ROLE_SKILLS). */
@@ -145,6 +148,7 @@ export const ROLE_SKILLS = {
   fixer: ["test-fixing", "coding-best-practices"],
   "lead-reviewer": ["code-review"],
   "peer-reviewer": ["code-review"],
+  retro: ["technical-writing"],
 };
 
 export const isCodeReviewRole = (role) => role === "lead-reviewer" || role === "peer-reviewer";

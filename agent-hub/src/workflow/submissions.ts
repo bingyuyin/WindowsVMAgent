@@ -353,13 +353,13 @@ const STAGE_ALIASES: Record<string, StageKind> = {
   doc: "document",
 };
 
-export function normalizePlan(input: unknown): PlanSubmissionInput {
+export function normalizePlan(input: unknown, repoSkills: readonly string[] = []): PlanSubmissionInput {
   const raw = (input ?? {}) as Record<string, unknown>;
   if (!Array.isArray(raw.stages) || !raw.stages.length) {
     throw new Error(`\`stages\` must be a non-empty array using: ${STAGE_ORDER.join(", ")}, or review.`);
   }
   const names = raw.stages.map((value) => String(value ?? "").trim().toLowerCase());
-  if (names.some(isReviewStage)) return normalizeReviewPlan(raw, names);
+  if (names.some(isReviewStage)) return normalizeReviewPlan(raw, names, repoSkills);
   const chosen = new Set<StageKind>();
   for (const [index, name] of names.entries()) {
     const stage = stageNamed(name);
@@ -382,7 +382,50 @@ export function normalizePlan(input: unknown): PlanSubmissionInput {
       "`briefing` is required: tell the sub-agents what you learned about the repository (relevant modules/files, conventions, how to build and test, pitfalls).",
     );
   }
-  return { stages, rationale: truncate(rationale, 2000), instructions, briefing: truncate(briefing, 6000) };
+  const skills = nonEmpty(normalizePlanSkills(raw.skills, stages, repoSkills));
+  return { stages, rationale: truncate(rationale, 2000), instructions, briefing: truncate(briefing, 6000), ...(skills ? { skills } : {}) };
+}
+
+const MAX_STAGE_SKILLS = 10;
+
+/**
+ * The planner's `skills`: for each of `keys` (its stages, or "review"), the repository skills that team's agents must
+ * load. Names match the repository's skills case-insensitively and come back as the repository spells them; a key the
+ * plan has no team for is ignored, an unknown name goes back to the planner.
+ */
+export function normalizePlanSkills(value: unknown, keys: readonly string[], known: readonly string[]): Record<string, string[]> {
+  if (value === undefined || value === null || !known.length) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("`skills` must be an object: for each stage, the list of repository skills its agents must load.");
+  }
+  const byName = new Map(known.map((name) => [name.toLowerCase(), name]));
+  const result: Record<string, string[]> = {};
+  for (const [rawKey, rawNames] of Object.entries(value as Record<string, unknown>)) {
+    const name = rawKey.trim().toLowerCase();
+    const key = isReviewStage(name) ? "review" : stageNamed(name);
+    if (!key || !keys.includes(key)) continue;
+    const items = Array.isArray(rawNames) ? rawNames : typeof rawNames === "string" ? rawNames.split(/[,\s]+/) : [];
+    const names: string[] = [];
+    for (const item of items) {
+      const skill = String(item ?? "").trim().replace(/^`+|`+$/g, "");
+      if (!skill) continue;
+      const canonical = byName.get(skill.toLowerCase());
+      if (!canonical) {
+        throw new Error(
+          `skills.${key}: '${truncate(skill, 80)}' is not one of the repository's skills (${known.join(", ")}). Name repository skills only - the hub gives its own best-practice skills to the agents anyway - or leave the stage out of \`skills\`.`,
+        );
+      }
+      if (!names.includes(canonical)) names.push(canonical);
+    }
+    result[key] = names.slice(0, MAX_STAGE_SKILLS);
+  }
+  return result;
+}
+
+/** The stages that name at least one skill, or undefined when none does. */
+function nonEmpty(skills: Record<string, string[]>): Partial<Record<StageKind, string[]>> | undefined {
+  const entries = Object.entries(skills).filter(([, names]) => names.length);
+  return entries.length ? (Object.fromEntries(entries) as Partial<Record<StageKind, string[]>>) : undefined;
 }
 
 /** The stage a planner means by a name ("code", "tests", "docs"...), if any. */
@@ -396,7 +439,7 @@ export function isReviewStage(name: string): boolean {
 }
 
 /** A plan for a code review: the review team alone, the change to review, and what the reviewers should focus on. */
-function normalizeReviewPlan(raw: Record<string, unknown>, names: string[]): PlanSubmissionInput {
+function normalizeReviewPlan(raw: Record<string, unknown>, names: string[], repoSkills: readonly string[]): PlanSubmissionInput {
   if (names.some((name) => !isReviewStage(name))) {
     throw new Error(
       'A code review stands alone: when the request is to review an existing change (a pull request or a branch), submit stages ["review"] only - the reviewers read and judge the change; they do not change code or run tests. When the request is to make a change, leave review out (the coding team reviews its own work).',
@@ -422,12 +465,13 @@ function normalizeReviewPlan(raw: Record<string, unknown>, names: string[]): Pla
   if (!briefing) {
     throw new Error("`briefing` is required: tell the reviewers what you learned about the repository (architecture, conventions, how it is built and tested).");
   }
+  const skills = normalizePlanSkills(raw.skills, ["review"], repoSkills).review ?? [];
   return {
     stages: [],
     rationale: truncate(rationale, 2000),
     instructions: {},
     briefing: truncate(briefing, 6000),
-    review: { target: truncate(target, 1000), ...(base ? { base } : {}), instructions: truncate(instructions, 4000) },
+    review: { target: truncate(target, 1000), ...(base ? { base } : {}), instructions: truncate(instructions, 4000), ...(skills.length ? { skills } : {}) },
   };
 }
 

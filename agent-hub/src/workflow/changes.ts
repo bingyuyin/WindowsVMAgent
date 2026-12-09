@@ -12,7 +12,7 @@ import {
   type TaskKind,
 } from "../types.ts";
 import { truncate } from "../util.ts";
-import { isReviewStage, stageNamed } from "./submissions.ts";
+import { isReviewStage, normalizePlanSkills, stageNamed } from "./submissions.ts";
 
 /**
  * Change requests: what the user asks of a task after it ran (or while it waits), whatever its state. The manager
@@ -45,6 +45,8 @@ export interface ChangeDecision {
   instructions: Partial<Record<StageKind, string>>;
   rationale: string;
   briefing?: string;
+  /** Repository skills for the stages the manager named; each replaces the stage's current list. */
+  skills?: Partial<Record<StageKind, string[]>>;
   routing: "manager" | "user";
   /** The manager could not re-plan: the requests go to the latest stage, and nothing else changes. */
   fallback?: boolean;
@@ -139,7 +141,17 @@ export function normalizeChangePlan(input: unknown, task: Task): ChangeDecision 
   const rationale = typeof raw.rationale === "string" ? raw.rationale.trim() : "";
   if (!rationale) throw new Error("`rationale` is required: explain in 1-3 sentences why these teams handle the request.");
   const briefing = typeof raw.briefing === "string" && raw.briefing.trim() ? truncate(raw.briefing.trim(), 6000) : undefined;
-  return { stages, ...(changeStage ? { changeStage } : {}), instructions, rationale: truncate(rationale, 2000), ...(briefing ? { briefing } : {}), routing: "manager" };
+  const repoSkills = (task.context?.skills ?? []).filter((skill) => skill.source === "repo").map((skill) => skill.name);
+  const skills = normalizePlanSkills(raw.skills, stages, repoSkills) as Partial<Record<StageKind, string[]>>;
+  return {
+    stages,
+    ...(changeStage ? { changeStage } : {}),
+    instructions,
+    rationale: truncate(rationale, 2000),
+    ...(briefing ? { briefing } : {}),
+    ...(Object.keys(skills).length ? { skills } : {}),
+    routing: "manager",
+  };
 }
 
 /**
@@ -229,6 +241,8 @@ export function applyChangePlan(task: Task, requests: readonly ChangeRequest[], 
       }
     }
     const briefing = decision.briefing ?? task.plan?.briefing;
+    const skills: Partial<Record<StageKind, string[]>> = { ...(task.plan?.skills ?? {}), ...(decision.skills ?? {}) };
+    for (const kind of Object.keys(skills) as StageKind[]) if (!skills[kind]?.length) delete skills[kind];
     task.plan = {
       ...task.plan,
       stages,
@@ -237,6 +251,8 @@ export function applyChangePlan(task: Task, requests: readonly ChangeRequest[], 
       ...(briefing ? { briefing } : {}),
       plannedAt: task.plan?.plannedAt ?? now,
     };
+    if (Object.keys(skills).length) task.plan.skills = skills;
+    else delete task.plan.skills;
   }
 
   const handledBy = target ?? added[0] ?? stages.find((kind) => !finished(stageOf(kind)));

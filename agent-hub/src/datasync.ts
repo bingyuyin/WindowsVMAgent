@@ -497,6 +497,22 @@ export function planLoad(snapshot: Snapshot, local: LocalState, options: { keepL
       for (const agent of task.agents ?? []) if (agent.status === "working" || agent.status === "idle") agent.status = "cancelled";
     }
     if (task.push?.status === "pushing") task.push = { ...task.push, status: "failed", reason: "The data was pushed while this branch was being pushed; push it again" };
+    if (task.retro && !(isObject(task.retro) && Array.isArray(task.retro.candidates))) delete task.retro;
+    if (task.retro) {
+      delete task.retro.sessionId;
+      if (task.retro.status === "running") {
+        task.retro.status = "failed";
+        task.retro.error = "The data was pushed while a retrospective of this task ran. Run it again.";
+        task.retro.finishedAt ??= nowIso();
+        delete task.retro.activity;
+      }
+      // Proposals made into to-dos point at those to-dos here (or at none, when they did not come along).
+      for (const candidate of task.retro.candidates) {
+        const local = candidate.todoId ? todos.ids.get(candidate.todoId) : undefined;
+        if (local) candidate.todoId = local;
+        else delete candidate.todoId;
+      }
+    }
     delete task.autoResumes;
     // New events continue after every event of the timeline (a torn last line, from a crash, is dropped).
     const files = new Map(filesOf.get(record.id) ?? []);

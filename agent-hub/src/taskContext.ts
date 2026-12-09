@@ -1,6 +1,7 @@
 import { stageState } from "./agents/prompts.ts";
 import { docForPrompt, formatOfPath } from "./docs.ts";
 import { diffBetween, diffStatBetween } from "./git.ts";
+import { retroMarkdown } from "./retro/report.ts";
 import type { Store } from "./store.ts";
 import {
   authorRoleFor,
@@ -113,6 +114,13 @@ export async function buildTaskMaterial(store: Store, task: Task): Promise<TaskM
       path: "review.md",
       about: "the code review: the change reviewed, the final review and its comments as the user curated them, both reviewers' comments, their discussion and what was published",
       content: reviewDocument(task, task.review),
+    });
+  }
+  if (task.retro?.status === "done") {
+    files.push({
+      path: "retro.md",
+      about: "the task's retrospective: how the run went, the proposals for the agents' environment (repository, CI, Agent Hub) with their evidence, and the user's triage",
+      content: retroMarkdown(task, task.retro),
     });
   }
   for (const document of documents) {

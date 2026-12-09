@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { createPermissionPolicy, evaluatePermission, parseGitCommand, splitCommandText } from "../src/agents/policy.ts";
-import { describeTool } from "../src/agents/copilotDriver.ts";
+import { describeTool, forwardEvent, toolTarget } from "../src/agents/copilotDriver.ts";
 import { recoveryPrompt, restartNote, contextBlock, systemPromptFor, unitTestFailurePrompt } from "../src/agents/prompts.ts";
 import { buildSubmitTools } from "../src/agents/tools.ts";
 import { describeBuild, fingerprint, readBuildInfo } from "../src/build.ts";
@@ -18,6 +18,7 @@ import {
   roleGuidance,
   ROLE_SKILLS,
   skillsForRole,
+  skillsNamedIn,
   techSkillsFor,
 } from "../src/context.ts";
 import { docForPrompt, docForViewer, documentProblem, formatOfPath, isDocumentPath, loadDocTemplates, renderDocTemplate } from "../src/docs.ts";
@@ -194,6 +195,67 @@ describe("tool labels", () => {
     assert.equal(describeTool("skill", {}, cwd), "Loading a skill");
     assert.equal(describeTool("submit_test_results", { status: "failed" }, cwd), "Submitting test results (failed)");
     assert.equal(describeTool("submit_plan", { stages: ["coding", "testing"] }, cwd), "Submitting plan (coding → testing)");
+  });
+
+  test("tells which skill a skill call loads and which file a read views", () => {
+    assert.deepEqual(toolTarget("skill", { skill: " rust-migration " }, cwd), { skill: "rust-migration" });
+    assert.deepEqual(toolTarget("skill", { name: "code-review" }, cwd), { skill: "code-review" });
+    assert.deepEqual(toolTarget("skill", {}, cwd), {});
+    assert.deepEqual(toolTarget("view", { path: ".github/skills/x/SKILL.md" }, cwd), { file: path.join(cwd, ".github", "skills", "x", "SKILL.md") });
+    assert.deepEqual(toolTarget("str_replace_editor", { command: "view", path: path.join(cwd, "a.ts") }, cwd), { file: path.join(cwd, "a.ts") });
+    assert.deepEqual(toolTarget("str_replace_editor", { command: "create", path: path.join(cwd, "a.ts") }, cwd), {});
+    assert.deepEqual(toolTarget("powershell", { command: "view", path: "a.ts" }, cwd), {});
+  });
+
+  test("relays the skills the runtime reports the agent invoked, not its sub-agents'", () => {
+    const invoked: string[] = [];
+    const ignore = () => undefined;
+    const observer = { onDelta: ignore, onMessage: ignore, onIntent: ignore, onToolStart: ignore, onToolDone: ignore, onUsage: ignore, onError: ignore, onInfo: ignore, onHeartbeat: ignore, onSkill: (info: { name: string }) => void invoked.push(info.name) };
+    const event = (data: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ type: "skill.invoked", data, ...extra }) as never;
+    forwardEvent(event({ name: "rust-migration", path: "/r/.github/skills/rust-migration/SKILL.md" }), observer, new Map(), cwd);
+    forwardEvent(event({ name: "release-notes", path: "/r/x" }, { agentId: "sub-1" }), observer, new Map(), cwd);
+    assert.deepEqual(invoked, ["rust-migration"]);
+  });
+});
+
+describe("repository skills a task requires", () => {
+  const skills = ["rust-migration", "rust-best-practices", "pr-description", "kusto-expertise", "contract-validation", "release-notes"].map((name) => ({ name }));
+  const named = (text: string) => skillsNamedIn(skills, text);
+
+  test("a skill is required when the request names every meaningful word of it, in any inflection", () => {
+    assert.deepEqual(named("Migrate the config parser to Rust"), ["rust-migration", "rust-best-practices"]);
+    assert.deepEqual(named("Fix the crash in the Rust service"), ["rust-best-practices"], "best practices apply to any work in their technology");
+    assert.deepEqual(named("Migrate the database schema"), [], "a single word of the name is not enough");
+    assert.deepEqual(named("Write the PR description"), ["pr-description"]);
+    assert.deepEqual(named("Prepare the description"), [], "short words match whole words only");
+    assert.deepEqual(named("Validate the contracts after the change"), ["contract-validation"]);
+    assert.deepEqual(named("Write a Kusto query for the dashboard"), []);
+    assert.deepEqual(named("Add release notes for 2.1"), ["release-notes"]);
+    assert.deepEqual(named("Do not release it yet"), [], "\"not\" is not \"notes\"");
+    assert.deepEqual(skillsNamedIn([{ name: "skills" }, { name: "the-best" }], "the best skills"), [], "a name of filler words only never matches");
+    // Whole words only: a word that starts with, contains or extends a name's word does not name it.
+    const tech = ["java", "auth", "react", "go", "git-workflow"].map((name) => ({ name }));
+    assert.deepEqual(skillsNamedIn(tech, "Port the JavaScript author page to the reactor; go through GitHub"), []);
+    assert.deepEqual(skillsNamedIn(tech, "Fix the Java auth flow in React, then the git workflow. Go is next"), ["java", "auth", "react", "git-workflow"], "names of short words only (go) never match");
+  });
+
+  test("the planner names skills per stage from the repository's own; unknown names go back to it", () => {
+    const base = { stages: ["coding", "testing"], rationale: "r", instructions: { coding: "c", testing: "t" }, briefing: "b" };
+    const known = ["rust-migration", "release-notes"];
+    assert.deepEqual(normalizePlan({ ...base, skills: { Code: ["Rust-Migration", "rust-migration"], tests: "release-notes, rust-migration", document: ["release-notes"] } }, known).skills, {
+      coding: ["rust-migration"],
+      testing: ["release-notes", "rust-migration"],
+    });
+    assert.equal(normalizePlan({ ...base, skills: { coding: [] } }, known).skills, undefined);
+    assert.equal(normalizePlan({ ...base, skills: { coding: ["anything"] } }, []).skills, undefined, "a repository without skills ignores them");
+    assert.throws(
+      () => normalizePlan({ ...base, skills: { coding: ["rust-best-practices"] } }, known),
+      /^Error: skills\.coding: 'rust-best-practices' is not one of the repository's skills \(rust-migration, release-notes\)\. Name repository skills only/,
+    );
+    assert.throws(() => normalizePlan({ ...base, skills: ["rust-migration"] }, known), /`skills` must be an object/);
+    const review = normalizePlan({ stages: ["review"], review_target: "#12", rationale: "r", instructions: { review: "x" }, briefing: "b", skills: { review: ["release-notes"], coding: ["rust-migration"] } }, known);
+    assert.deepEqual(review.review?.skills, ["release-notes"]);
+    assert.equal(review.skills, undefined);
   });
 });
 

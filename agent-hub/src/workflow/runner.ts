@@ -58,6 +58,8 @@ import { CancelledError, errorMessage, firstLine, HttpError, KeyedMutex, nowIso,
 import { modelFor, reviewedChange, WorkflowEngine, type EngineHooks } from "./engine.ts";
 import { applyChangePlan, pendingChangeRequests } from "./changes.ts";
 import { summarizeTask } from "./summary.ts";
+import { RetroRunner } from "../retro/runner.ts";
+import { retroMarkdown } from "../retro/report.ts";
 
 export interface SubmitTaskInput {
   title?: string;
@@ -81,7 +83,8 @@ export interface SubmitTaskInput {
 /** The subset of the Copilot service the runner depends on. */
 export interface RuntimeGate {
   isReady(): boolean;
-  deleteSessions(sessionIds: readonly string[]): Promise<void>;
+  /** Resolves to false when no running runtime could delete the sessions. */
+  deleteSessions(sessionIds: readonly string[]): Promise<boolean>;
 }
 
 /** Looks up pull requests to review and publishes code reviews on them (the GitHub CLI). */
@@ -107,6 +110,9 @@ export interface RunnerDeps {
   stallAfterMs?: number;
   /** Runs the coding agents' unit test commands when the manager verifies them (default: the real shell). */
   runCommand?: CommandRunner;
+  /** The hub's retro skill and the hub files its agent may read (defaults: manual-skills/retro, src/agents and the README). */
+  retroSkillFile?: string;
+  hubReadRoots?: readonly string[];
 }
 
 interface RunningTask {
@@ -193,14 +199,28 @@ export class TaskRunner {
   private monitorTimer: NodeJS.Timeout | null = null;
   private lastCheckAt: string | null = null;
   private shuttingDown = false;
+  private readonly retros: RetroRunner;
 
   constructor(deps: RunnerDeps) {
     this.deps = deps;
+    this.retros = new RetroRunner({
+      store: deps.store,
+      driver: deps.driver,
+      runtime: deps.runtime,
+      worktreesDir: deps.worktreesDir,
+      hubSkills: deps.hubSkills,
+      ...(deps.retroSkillFile ? { skillFile: deps.retroSkillFile } : {}),
+      ...(deps.hubReadRoots ? { hubReadRoots: deps.hubReadRoots } : {}),
+      isTaskActive: (id) => this.running.has(id) || ACTIVE_STATUSES.includes(this.get(id).status),
+      publish: (task) => this.publish(task),
+      scheduleUpdate: (task) => this.scheduleUpdate(task),
+    });
   }
 
   /** Restores tasks from the last run: running ones become interrupted (and are queued to resume if enabled). */
   init(): void {
     const { store } = this.deps;
+    this.retros.init();
     for (const task of store.tasks) {
       if (task.push?.status === "pushing") {
         task.push = { ...task.push, status: "failed", reason: "The hub stopped while the branch was being pushed; push it again", at: nowIso() };
@@ -243,12 +263,12 @@ export class TaskRunner {
   }
 
   /**
-   * The task is being worked on: queued, running, waiting for an answer, publishing its review or pushing its branch.
-   * Its record must not be swapped (Data sync).
+   * The task is being worked on: queued, running, waiting for an answer, publishing its review, pushing its branch or
+   * being looked back on (a retrospective). Its record must not be swapped (Data sync).
    */
   isBusy(id: string): boolean {
     const task = this.deps.store.getTask(id);
-    if (this.running.has(id) || this.publishing.has(id)) return true;
+    if (this.running.has(id) || this.publishing.has(id) || this.retros.isRunning(id)) return true;
     return Boolean(task && (ACTIVE_STATUSES.includes(task.status) || task.push?.status === "pushing"));
   }
 
@@ -739,6 +759,7 @@ export class TaskRunner {
     if (this.running.has(id) || ACTIVE_STATUSES.includes(task.status)) {
       throw new HttpError(409, "Cancel the task before deleting it");
     }
+    if (this.retros.isRunning(id)) throw new HttpError(409, "Stop the task's retrospective before deleting it");
     const repo = store.getRepo(task.repoId);
     const root = task.workspaceRoot ?? task.worktreePath ?? path.join(this.deps.worktreesDir, task.id);
     if (repo && fs.existsSync(repo.path) && task.baseSha && task.branch) {
@@ -750,7 +771,7 @@ export class TaskRunner {
     } else if (fs.existsSync(root)) {
       fs.rmSync(root, { recursive: true, force: true });
     }
-    await runtime.deleteSessions(task.sessions.map((session) => session.sessionId));
+    await runtime.deleteSessions([...task.sessions.map((session) => session.sessionId), ...(task.retro?.sessionId ? [task.retro.sessionId] : [])]);
     this.resumeQueue.delete(id);
     store.removeTask(id);
     await store.deleteTaskData(id);
@@ -760,6 +781,7 @@ export class TaskRunner {
   /** Starts queued tasks while there is capacity and the Copilot runtime is signed in; the rest stay queued. */
   pump(): void {
     if (this.shuttingDown || !this.deps.runtime.isReady()) return;
+    this.retros.sweep();
     this.resumeInterrupted();
     const limit = this.capacity();
     const queued = this.deps.store.tasks
@@ -773,11 +795,12 @@ export class TaskRunner {
     }
   }
 
-  /** Waits until no task is running and post-completion work (pushes) has finished (used by tests and shutdown). */
+  /** Waits until no task is running and post-completion work (pushes, retrospectives) has finished (used by tests and shutdown). */
   async idle(): Promise<void> {
     while (this.running.size || this.postWork.size) {
       await Promise.all([...[...this.running.values()].map((entry) => entry.done), ...this.postWork]);
     }
+    await this.retros.idle();
   }
 
   async shutdown(): Promise<void> {
@@ -786,7 +809,39 @@ export class TaskRunner {
     const entries = [...this.running.values()];
     for (const entry of entries) entry.controller.abort();
     await Promise.all(entries.map((entry) => entry.engine?.abortAgents()));
-    await Promise.race([Promise.all([...entries.map((entry) => entry.done), ...this.postWork]), new Promise((resolve) => setTimeout(resolve, 5000))]);
+    await Promise.race([
+      Promise.all([...entries.map((entry) => entry.done), ...this.postWork, this.retros.shutdown()]),
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]);
+  }
+
+  // ---- Retrospectives ------------------------------------------------------------------------
+
+  /** Looks back on a finished task: a confined agent proposes changes to the agents' environment from sanitized evidence. */
+  startRetro(id: string, input: { model?: unknown } = {}): Task {
+    return this.retros.start(this.get(id), input);
+  }
+
+  cancelRetro(id: string): Task {
+    return this.retros.cancel(this.get(id));
+  }
+
+  decideRetro(id: string, candidateId: string, decision: unknown): Task {
+    return this.retros.decide(this.get(id), candidateId, decision);
+  }
+
+  retroTodo(id: string, candidateId: string): { title: string; description: string; repoId?: string } {
+    return this.retros.todoFor(this.get(id), candidateId);
+  }
+
+  linkRetroTodo(id: string, candidateId: string, todoId: string): Task {
+    return this.retros.linkTodo(this.get(id), candidateId, todoId);
+  }
+
+  retroAsMarkdown(id: string): { markdown: string } {
+    const task = this.get(id);
+    if (!task.retro || task.retro.status === "running") throw new HttpError(409, "The task has no finished retrospective");
+    return { markdown: retroMarkdown(task, task.retro) };
   }
 
   /** How many tasks may run at once: the Parallel tasks setting, never more than MAX_PARALLEL_TASKS. */

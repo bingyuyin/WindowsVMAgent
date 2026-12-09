@@ -7,6 +7,9 @@ import { TurnTimeoutError, type AgentDriver, type AgentHandle, type AgentObserve
 import { createPermissionPolicy } from "./policy.ts";
 import { buildSubmitTools } from "./tools.ts";
 
+/** Built-in tools a confined agent (the retrospective) never gets: it reads files with view, grep and glob only. */
+const CONFINED_EXCLUDED_TOOLS = ["powershell", "read_powershell", "write_powershell", "stop_powershell", "list_powershell", "bash", "create", "edit", "web_fetch", "web_search", "task", "read_agent", "list_agents", "write_agent"];
+
 /** Runs agents as GitHub Copilot SDK sessions on the hub's shared CopilotClient. */
 export class CopilotAgentDriver implements AgentDriver {
   private readonly copilot: CopilotService;
@@ -19,12 +22,15 @@ export class CopilotAgentDriver implements AgentDriver {
     const client = await this.copilot.requireClient();
     const sessionId = `hub-${spec.taskId.toLowerCase()}-${spec.role}-${randomId(6)}`;
     const toolNames = new Map<string, string>();
+    const sessionState = path.join(this.copilot.copilotHome, "session-state");
     const policy = createPermissionPolicy({
       readOnly: spec.readOnly,
       executeOnly: spec.executeOnly,
       workingDirectory: spec.workingDirectory,
-      scratchRoots: [path.join(this.copilot.copilotHome, "session-state")],
-      readRoots: spec.skillDirectories,
+      // A confined agent must not read other sessions' state: their logs are what the retrospective keeps from models.
+      scratchRoots: [spec.confined ? path.join(sessionState, sessionId) : sessionState],
+      readRoots: [...spec.skillDirectories, ...(spec.readRoots ?? [])],
+      confined: spec.confined,
     });
 
     const session = await client.createSession({
@@ -35,6 +41,7 @@ export class CopilotAgentDriver implements AgentDriver {
       trustWorkingDirectory: "session",
       systemMessage: { mode: "append", content: spec.systemPrompt },
       tools: buildSubmitTools(spec.submit),
+      ...(spec.confined ? { excludedTools: CONFINED_EXCLUDED_TOOLS } : {}),
       skillDirectories: spec.skillDirectories,
       disabledSkills: spec.disabledSkills,
       // Folder-level instruction files (a nested AGENTS.md) load when the agent reads files in their folders.
@@ -96,7 +103,8 @@ async function excludeInstructions(session: CopilotSession, files: readonly stri
   }
 }
 
-function forwardEvent(event: SessionEvent, observer: AgentObserver, toolNames: Map<string, string>, cwd: string): void {
+/** Relays a session event to the agent's observer (events of the agent's own sub-agents only partly). */
+export function forwardEvent(event: SessionEvent, observer: AgentObserver, toolNames: Map<string, string>, cwd: string): void {
   observer.onHeartbeat();
   const subAgent = Boolean((event as { agentId?: string }).agentId);
   switch (event.type) {
@@ -116,6 +124,7 @@ function forwardEvent(event: SessionEvent, observer: AgentObserver, toolNames: M
         name: event.data.toolName,
         label: describeTool(event.data.toolName, event.data.arguments, cwd),
         subAgent,
+        ...toolTarget(event.data.toolName, event.data.arguments, cwd),
       });
       break;
     case "tool.execution_complete":
@@ -126,6 +135,9 @@ function forwardEvent(event: SessionEvent, observer: AgentObserver, toolNames: M
         error: event.data.error?.message,
       });
       toolNames.delete(event.data.toolCallId);
+      break;
+    case "skill.invoked":
+      if (!subAgent && event.data.name) observer.onSkill?.({ name: event.data.name, path: event.data.path });
       break;
     case "assistant.usage":
       observer.onUsage({
@@ -153,6 +165,17 @@ function forwardEvent(event: SessionEvent, observer: AgentObserver, toolNames: M
 
 const ARGUMENT_KEYS = ["command", "path", "pattern", "url", "query", "description", "prompt"];
 
+/** The skill a skill tool call loads, or the file a read tool views (`view`, or an editor tool's view command). */
+export function toolTarget(name: string, args: unknown, cwd: string): { skill?: string; file?: string } {
+  if (!isRecord(args)) return {};
+  if (name === "skill") {
+    const skill = typeof args.skill === "string" ? args.skill : Object.values(args).find((value): value is string => typeof value === "string");
+    return skill?.trim() ? { skill: skill.trim() } : {};
+  }
+  const reads = name === "view" || name === "read_file" || (args.command === "view" && name !== "powershell" && name !== "bash");
+  return reads && typeof args.path === "string" && args.path.trim() ? { file: path.resolve(cwd, args.path.trim()) } : {};
+}
+
 export function describeTool(name: string, args: unknown, cwd: string): string {
   if (name === "submit_work") return "Submitting work for review";
   if (name === "submit_review") {
@@ -179,6 +202,10 @@ export function describeTool(name: string, args: unknown, cwd: string): string {
   if (name === "submit_signoff") {
     const agree = isRecord(args) && typeof args.agree === "boolean" ? (args.agree ? " (agrees)" : " (objects)") : "";
     return `Signing off on the final review${agree}`;
+  }
+  if (name === "submit_retro") {
+    const count = isRecord(args) && Array.isArray(args.candidates) ? args.candidates.length : null;
+    return `Submitting the retrospective${count !== null ? ` (${count} proposal${count === 1 ? "" : "s"})` : ""}`;
   }
   if (name === "skill") {
     const skill = isRecord(args) ? Object.values(args).find((value): value is string => typeof value === "string" && value.trim().length > 0) : undefined;

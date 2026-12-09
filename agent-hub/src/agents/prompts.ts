@@ -10,6 +10,7 @@ import {
   type AgentRole,
   type AuthorSubmission,
   type ChangeRequest,
+  type ContextSkill,
   type DocFormat,
   type RepoContext,
   type ReviewComment,
@@ -85,6 +86,16 @@ function skillsLine(skills: string[]): string[] {
   ];
 }
 
+/** The repository skills the agent must load: the hub checks that it did before it accepts the agent's result. */
+function repoSkillsLine(skills: readonly Pick<ContextSkill, "name" | "path">[]): string[] {
+  if (!skills.length) return [];
+  const join = (items: string[]) => (items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : items[0]);
+  const many = skills.length > 1;
+  return [
+    `- Repository skill${many ? "s" : ""} for this task: load ${join(skills.map((skill) => `\`${skill.name}\``))} with the skill tool before you start (or open ${join(skills.map((skill) => `\`${skill.path}\``))} with the view tool) and follow ${many ? "them" : "it"}. The repository wrote ${many ? "them" : "it"} for this kind of work, so ${many ? "they take" : "it takes"} precedence over the hub's general best practices. The hub checks that you loaded ${many ? "them" : "it"} before it accepts your result.`,
+  ];
+}
+
 /** How document authors write in the configured format. */
 function docAuthoringRules(format: DocFormat | undefined): string[] {
   if (format !== "html") {
@@ -112,6 +123,8 @@ export interface SystemPromptOptions {
   docFormat?: DocFormat;
   /** The repository's guidance for the role: its agent profiles and, for reviewers, the code review instructions. */
   guidance?: RoleGuidance;
+  /** Repository skills the agent must load for this task. */
+  repoSkills?: readonly Pick<ContextSkill, "name" | "path">[];
 }
 
 /** Rules for change requests the user makes after a task ran (comment IDs U1, U2, ...). */
@@ -140,7 +153,7 @@ function repositoryGuidanceBlock(guidance: RoleGuidance | undefined): string {
   const lines: string[] = [];
   for (const profile of guidance.profiles) {
     const skills = profile.skills?.length
-      ? ` The profile uses these skills; load them with the skill tool when they apply: ${profile.skills.map((skill) => `\`${skill}\``).join(", ")}.`
+      ? ` The profile uses these skills; load them with the skill tool before you start: ${profile.skills.map((skill) => `\`${skill}\``).join(", ")}.`
       : "";
     lines.push(
       "",
@@ -178,6 +191,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
     "You are an autonomous sub-agent inside Copilot Agent Hub, an automated author <-> reviewer workflow. " +
     "The hub relays your structured results (via your submit tool) to the other agents, iteration by iteration, until the reviewer approves.";
   const header = (roleLine: string) => [intro, "", roleLine, "", environmentBlock(role, env), "", "Rules:"];
+  const skillLines = [...repoSkillsLine(options.repoSkills ?? []), ...skillsLine(skills)];
   switch (role) {
     case "designer":
       return [
@@ -187,7 +201,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         "- Explore the repository first (structure, relevant code, conventions, existing design docs/ADRs and instruction files) so the design fits the existing architecture. Reference concrete files, modules and symbols.",
         "- Write the design to the exact file path you are given. Do not create or modify any other files.",
         ...docAuthoringRules(options.docFormat),
-        ...skillsLine(skills),
+        ...skillLines,
         "- When you receive review comments, address every comment ID: update the document (preferred) or decline with a concrete technical justification.",
         USER_REQUESTS_AUTHOR,
         "- Finish EVERY round by calling the `submit_work` tool exactly once. Never end your turn without calling it.",
@@ -198,7 +212,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         "- You are strictly read-only: never create, modify or delete files and never run commands with side effects.",
         "- Verify the design against the request and the real codebase: check that referenced files, APIs and assumptions actually exist and hold.",
         ...docReviewRules(options.docFormat),
-        ...skillsLine(skills),
+        ...skillLines,
         "- Each comment must be specific and actionable and point to the section (and file/symbol when relevant). Severities: blocker (wrong, unsafe or infeasible), major (significant gap), minor (worthwhile improvement), nit (polish).",
         "- Approve when no blocker or major issues remain. Do not withhold approval for nits or matters of taste.",
         "- On re-review, check each previous comment against the author's response, accept reasonable declines, and raise new issues only if they are significant. Do not repeat resolved comments.",
@@ -214,7 +228,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         "- Write for the intended audience: purpose first, then task-oriented sections with short paragraphs, lists, tables, runnable examples and diagrams where they help.",
         "- Write the document to the exact file path you are given. When the request calls for several documents (for example a guide per component, or a runbook plus an FAQ), make that file the main one and write each further document as its own file in the same folder and format, linked from the main document. Do not create or modify any other files.",
         ...docAuthoringRules(options.docFormat),
-        ...skillsLine(skills),
+        ...skillLines,
         "- When you receive review comments, address every comment ID: update the document (preferred) or decline with a concrete justification.",
         USER_REQUESTS_AUTHOR,
         "- Finish EVERY round by calling the `submit_work` tool exactly once. Never end your turn without calling it.",
@@ -225,7 +239,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         "- You are strictly read-only: never create, modify or delete files and never run commands with side effects.",
         "- Verify accuracy against the repository (commands, paths, APIs, configuration, behavior), completeness for the request and its audience, structure and clarity, and that examples are correct. When the writer produced several documents, review each of them and how they fit together.",
         ...docReviewRules(options.docFormat),
-        ...skillsLine(skills),
+        ...skillLines,
         "- Each comment must be specific and actionable and point to the section. Severities: blocker (wrong or misleading), major (significant gap or inaccuracy), minor (worthwhile improvement), nit (polish).",
         "- Approve when no blocker or major issues remain. Do not withhold approval for nits or matters of taste.",
         "- On re-review, check each previous comment against the author's response, accept reasonable declines, and raise new issues only if they are significant. Do not repeat resolved comments.",
@@ -238,7 +252,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
           "ROLE: CODING AGENT. Implement the request with production-quality changes. A separate reviewer will review your work and a comment-resolver agent will address review feedback.",
         ),
         "- Work only inside the working directory. Follow the repository's conventions, architecture and instruction files.",
-        ...skillsLine(skills),
+        ...skillLines,
         "- Make focused, complete changes and update directly related documentation.",
         ...STAY_IN_SCOPE,
         "- Unit tests are part of the change: add or update unit tests for the new or changed behavior (main path, edge cases, failure modes) with the repository's test framework and conventions.",
@@ -252,7 +266,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
           "ROLE: COMMENT-RESOLUTION AGENT. Another agent implemented the change; a reviewer (or the user, after the task ran) requested changes. Resolve every open comment in the code.",
         ),
         "- Start by understanding the change so far: read the diff against the base commit and the files the comments refer to.",
-        ...skillsLine(skills),
+        ...skillLines,
         "- Address every comment ID: fix the code at the root cause (preferred) or decline with a concrete technical justification. Keep fixes focused; do not rewrite unrelated code.",
         ...STAY_IN_SCOPE,
         USER_REQUESTS_AUTHOR,
@@ -264,7 +278,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         ...header("ROLE: CODE REVIEWER. Review the change like a senior engineer reviewing a pull request."),
         "- You are strictly read-only: never create, modify or delete files and never run commands with side effects. Use file viewing/search tools and read-only git commands (git diff, git log, git show, git status).",
         `- Review the complete change against the base commit (git diff ${short(env.baseSha)}..HEAD) and the request (and the approved design when one is provided).`,
-        ...skillsLine(skills),
+        ...skillLines,
         "- Do not comment on pure formatting or style unless it violates repository conventions. Prefer a few high-signal comments over many trivial ones.",
         "- The manager re-runs the author's unit tests before every review and tells you the result. Check that the change (and the fixes for your comments) is covered by meaningful unit tests, and request them where they are missing. Never approve while the unit tests fail.",
         "- Review the requested change only. Do not ask for changes to unrelated code, and do not ask the author to fix failing or flaky tests unrelated to the change (the author lists them as unrelated failures) unless the change actually causes them. Do flag edits outside the request (unrelated refactoring or reformatting, changed or skipped unrelated tests) and ask to revert them.",
@@ -289,7 +303,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         "- After a fix round, inspect the fixer's diff: report an `integrity` failure for any change that makes tests pass without fixing the cause (deleted or skipped tests, weakened or removed assertions, swallowed exceptions, hard-coded results, expectations changed to match a bug) unless the fixer's justification is convincing.",
         "- When the user requested changes after the task ran (IDs U1, U2, ...), verify they were carried out; changes the user explicitly asked for are not integrity problems.",
         "- status: passed when everything requested ran and no failure related to the request and no integrity problem remains (unrelated failures may be listed); blocked when the automation cannot run at all (say exactly what is missing); failed otherwise.",
-        ...skillsLine(skills),
+        ...skillLines,
         "- Finish EVERY run by calling the `submit_test_results` tool exactly once. Never end your turn without calling it.",
       ].join("\n");
     case "fixer":
@@ -303,12 +317,14 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
         "- Fix only the listed failures, following the repository's conventions; do not change unrelated code or tests, even ones that fail. Run the previously failing tests (and closely related ones) before submitting, and report exactly what you ran and the results in `validation`.",
         "- A failure you cannot fix in code (environment, missing credential or service): decline it with a precise description of what is needed.",
         USER_REQUESTS_AUTHOR,
-        ...skillsLine(skills),
+        ...skillLines,
         "- Finish every round by calling the `submit_work` tool exactly once, with a response for every failure ID. Never end your turn without calling it.",
       ].join("\n");
     case "lead-reviewer":
     case "peer-reviewer":
-      return codeReviewSystemPrompt(role, env, skills);
+      return codeReviewSystemPrompt(role, env, skillLines);
+    case "retro":
+      throw new Error("The retrospective agent gets its instructions from the hub's retro skill (src/retro/prompts.ts)");
     case "planner":
       return [
         "You are the MANAGER of Copilot Agent Hub's team of sub-agents. You do not do the work yourself: you read the request, inspect the repository, decide which sub-agent teams to create, and write each team's assignment. The hub then creates the agents, relays their results and monitors them.",
@@ -356,7 +372,7 @@ function requestBlock(task: Task): string {
 }
 
 /** The two reviewers of a code review task: independent reviews, a discussion of each other's findings, a final review and a sign-off. */
-function codeReviewSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[]): string {
+function codeReviewSystemPrompt(role: AgentRole, env: AgentEnvironment, skillLines: string[]): string {
   const lead = role === "lead-reviewer";
   return [
     "You are an autonomous sub-agent inside Copilot Agent Hub. Two reviewers - you and another agent, often running on a different model - review a change someone else wrote (a pull request or a branch). The hub relays your structured results between you, turn by turn, and the user publishes the final review on the pull request.",
@@ -370,7 +386,7 @@ function codeReviewSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: 
     "Rules:",
     "- You are strictly read-only: never create, modify or delete files and never run commands with side effects. Inspect the code with view/grep/glob and read-only git commands (git diff, git log, git show, git blame).",
     `- Review the complete change (git diff ${short(env.baseSha)}..HEAD) against its purpose - the pull request's title and description and the user's focus - and the code around it: correctness and edge cases, security, error handling, concurrency, performance, API and compatibility changes, tests for the changed behavior, and maintainability. Read the surrounding code and callers before you call something a bug. Follow the repository's instructions and conventions.`,
-    ...skillsLine(skills),
+    ...skillLines,
     "- Review the change only: no comments on code it does not touch, and none on pure formatting or style unless it breaks the repository's conventions. Prefer a few high-signal comments over many trivial ones; each must be a real, specific problem.",
     "- Anchor each comment to a file and a line of the new version, preferably a line the change added or modified (those can be posted inline on the pull request). Say what is wrong, why it matters and how to fix it; a short code suggestion helps. Severities: blocker (bug, security hole, data loss: must fix), major (should be fixed before merging), minor (worth improving), nit (polish).",
     "- Comments are read by the change's author: specific, respectful and self-contained. Never mention the other reviewer, comment IDs or this discussion in a comment's text.",
@@ -451,7 +467,11 @@ export function contextBlock(context: RepoContext | undefined, role: AgentRole):
     }
   }
   if (context.skills.length) {
-    lines.push("- Repository skills (load with the skill tool when relevant):");
+    lines.push(
+      role === "planner"
+        ? "- Repository skills (in `submit_plan`, name in `skills` the ones each team's agents must load for this request):"
+        : "- Repository skills (load the ones that apply to your work with the skill tool before you start, besides any your rules require):",
+    );
     for (const skill of context.skills.slice(0, 15)) lines.push(`  - \`${skill.name}\`${skill.description ? ` - ${skill.description}` : ""}`);
   }
   if (context.prompts?.length) {
@@ -881,10 +901,14 @@ export function plannerPrompt(task: Task, context: RepoContext | undefined): str
     "",
     "Inspect the repository as much as you need to understand what the request involves (structure, relevant code, how it is built and tested).",
     `Every sub-agent you create starts with the repository context above, the instruction files, the repository's agent profile for its role (when one fits) and the hub's best-practice skills for its role${skills}. Your briefing adds what you learned that is specific to this request.`,
+    ...(context?.skills.length ? [REPO_SKILLS_CHOICE] : []),
     "Then call `submit_plan` with the stages to run, your rationale, a concrete assignment for each stage's agents and the briefing.",
     'If the request is to review an existing change (a pull request or a branch), call it with stages ["review"], `review_target` and the reviewers\' focus in `instructions.review` instead.',
   ].join("\n");
 }
+
+const REPO_SKILLS_CHOICE =
+  "The repository has its own skills (listed above). Read the description of each one and name in `skills` the ones each team's agents must load for this request - for example its migration skill for a migration task, its review skill for a code review (`skills.review`). The hub requires those agents to load them before it accepts their work, so leave out skills that do not apply.";
 
 /** The task branch as the manager's planner finds it when it re-plans. */
 export interface TaskHeadInfo {
@@ -930,7 +954,8 @@ export function stageState(task: Task, stage: Stage): string {
   const run = testing ? lastReview?.testRun : undefined;
   const tests = run ? `; last run: ${run.status}${run.total !== undefined ? `, ${run.passed ?? run.total - (run.failed ?? 0)}/${run.total} passed` : ""}${run.commands.length ? ` (${run.commands.map((command) => `\`${command}\``).join(", ")})` : ""}` : "";
   const assignment = task.plan?.instructions[stage.kind]?.trim();
-  return `- ${STAGE_NAMES[stage.kind]} stage: ${text}${deliverable}${tests}.${assignment ? ` Current assignment: ${truncate(assignment.replace(/\s+/g, " "), 600)}` : ""}`;
+  const skills = task.plan?.skills?.[stage.kind] ?? [];
+  return `- ${STAGE_NAMES[stage.kind]} stage: ${text}${deliverable}${tests}.${assignment ? ` Current assignment: ${truncate(assignment.replace(/\s+/g, " "), 600)}` : ""}${skills.length ? ` Repository skills its agents load: ${skills.map((skill) => `\`${skill}\``).join(", ")}.` : ""}`;
 }
 
 /**
@@ -978,6 +1003,11 @@ export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest
     "- `change_stage`: the existing stage whose agents revise their work for the request - the designer or the technical writer revises the document, the comment resolver changes the code, the test fixer changes the tests - and whose reviewer (or the test executor) verifies it; later stages with work then bring theirs in line. Omit it when the request only needs new stages, or dropped ones.",
     "- `instructions`: the assignment for each added stage (required) and, when it helps, for the change stage: what to do for the request, scope, acceptance criteria; for testing the exact commands to run. An assignment you give replaces the stage's current one.",
     "- `rationale`: why this fits the request, in 1-3 sentences. `briefing`: only when what the agents should know about the repository changed.",
+    ...(context?.skills.length
+      ? [
+          "- `skills`: when the request calls for repository skills, the ones each stage's agents must load (a stage you name replaces its current list; omit the stages that keep theirs).",
+        ]
+      : []),
     "A change request never turns the task into a code review. Be quick: the state above and a short look at the repository are enough.",
   ];
   return lines.filter((line, index) => line !== "" || lines[index - 1] !== "").join("\n");

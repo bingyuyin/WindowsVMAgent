@@ -1,10 +1,19 @@
 import { defineTool, type Tool } from "@github/copilot-sdk";
-import type { CodeReviewTool, PlanSubmissionInput, ReviewSubmissionInput, SubmitChannel, TestRunSubmissionInput, WorkSubmissionInput } from "./driver.ts";
+import type {
+  CodeReviewTool,
+  PlanSubmissionInput,
+  RetroSubmissionInput,
+  ReviewSubmissionInput,
+  SubmitChannel,
+  TestRunSubmissionInput,
+  WorkSubmissionInput,
+} from "./driver.ts";
 
 export const SUBMIT_WORK_TOOL = "submit_work";
 export const SUBMIT_REVIEW_TOOL = "submit_review";
 export const SUBMIT_TEST_RESULTS_TOOL = "submit_test_results";
 export const SUBMIT_PLAN_TOOL = "submit_plan";
+export const SUBMIT_RETRO_TOOL = "submit_retro";
 
 export const submitWorkSchema = {
   type: "object",
@@ -200,6 +209,18 @@ export const submitPlanSchema = {
       description:
         "What every sub-agent should know about the repository before it starts, from your inspection: the architecture and the modules/files relevant to this request, conventions to follow, how to build and test (commands you verified exist) and pitfalls. Specific to this request, not generic advice.",
     },
+    skills: {
+      type: "object",
+      description:
+        "Optional, when the repository has its own skills: for each stage (or review), the repository skills its agents must load for this request, by name from the repository context. The hub makes those agents load them before it accepts their work, so name only the skills that apply.",
+      properties: {
+        design: { type: "array", items: { type: "string" } },
+        coding: { type: "array", items: { type: "string" } },
+        testing: { type: "array", items: { type: "string" } },
+        document: { type: "array", items: { type: "string" } },
+        review: { type: "array", items: { type: "string" } },
+      },
+    },
   },
   required: ["stages", "rationale", "instructions", "briefing"],
 } as const;
@@ -382,6 +403,54 @@ export const submitSignoffSchema = {
   required: ["agree", "summary"],
 } as const;
 
+export const submitRetroSchema = {
+  type: "object",
+  properties: {
+    summary: {
+      type: "string",
+      description: "How the run went and what would help the next task most, in 2-6 sentences (markdown). When nothing is worth changing, say so here.",
+    },
+    candidates: {
+      type: "array",
+      description: "Proposed changes to the agents' environment, most severe first (at most 12). Empty when nothing is worth changing.",
+      items: {
+        type: "object",
+        properties: {
+          severity: { type: "string", enum: ["high", "medium", "low"], description: "How often the friction occurred x what it cost x how far a fix reaches." },
+          category: { type: "string", enum: ["navigation", "checks", "standards", "always-loaded", "tool-economy", "no-op", "info-access"] },
+          target: {
+            type: "string",
+            enum: ["repo", "ci", "hub"],
+            description: "repo: the repository's agent setup (instructions, profiles, skills, docs). ci: its pipelines and checks. hub: Agent Hub's skills, prompts and workflow.",
+          },
+          fix_type: { type: "string", enum: ["check", "rule", "pointer", "delete", "access", "script"] },
+          artifact: { type: "string", description: "The file to change or create: repository-relative for repo and ci, hub-relative (e.g. skills/code-review/SKILL.md) for hub." },
+          title: { type: "string", description: "The change in one line." },
+          proposal: { type: "string", description: "What to change, at the level of a diff: what to add, move or delete (markdown)." },
+          evidence: {
+            type: "array",
+            description: "What the proposal is based on (at least one entry).",
+            items: {
+              type: "object",
+              properties: {
+                agent: { type: "string", description: "The role it concerns, e.g. coder or code-reviewer." },
+                event_seq: { type: "integer", description: "The event number in the evidence (#N), when there is one." },
+                note: { type: "string", description: "What happened, e.g. 'stage coding round 2: comment C4 about the same null check as C1'." },
+              },
+              required: ["note"],
+            },
+          },
+          expected_effect: { type: "string", description: "What the change saves the next task, e.g. 'one review round less on tasks that touch the parser'." },
+          net_lines: { type: "integer", description: "Net change in lines of steering text (negative when it shrinks); omit for checks and scripts." },
+          dedupe: { type: "string", description: "An existing rule, check or proposal it duplicates or extends, if any." },
+        },
+        required: ["severity", "category", "target", "fix_type", "artifact", "title", "proposal", "evidence", "expected_effect"],
+      },
+    },
+  },
+  required: ["summary", "candidates"],
+} as const;
+
 const CODE_REVIEW_TOOLS: Record<CodeReviewTool, { description: string; parameters: Record<string, unknown>; done: string }> = {
   submit_findings: {
     description: "Submit your independent review of the change: its summary, your assessment and verdict, and your comments. Call exactly once, as your final action.",
@@ -473,5 +542,15 @@ export function buildSubmitTool(channel: SubmitChannel): Tool<any> {
       });
     case "code-review":
       throw new Error("Code review reviewers have one tool per step: use buildSubmitTools");
+    case "retro":
+      return defineTool<RetroSubmissionInput>(SUBMIT_RETRO_TOOL, {
+        description: "Submit the retrospective: your summary of the run and the proposed changes to the agents' environment. Call exactly once, as your final action.",
+        parameters: submitRetroSchema,
+        handler: async (args) => {
+          await channel.onSubmit(args);
+          return "Retrospective recorded. Your turn is complete.";
+        },
+        ...terminal,
+      });
   }
 }

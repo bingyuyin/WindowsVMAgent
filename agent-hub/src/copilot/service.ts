@@ -311,10 +311,21 @@ export class CopilotService {
   }
 
   /** Removes persisted agent sessions (conversation history) from the hub's Copilot home. */
-  async deleteSessions(sessionIds: readonly string[]): Promise<void> {
+  /**
+   * Deletes agent sessions. Resolves to false when no running runtime could (it is stopped, or stopped meanwhile):
+   * they are still there, to delete later.
+   */
+  async deleteSessions(sessionIds: readonly string[]): Promise<boolean> {
     const client = this.client;
-    if (!client) return;
-    for (const sessionId of sessionIds) await client.deleteSession(sessionId).catch(() => undefined);
+    if (!client) return false;
+    let deleted = true;
+    for (const sessionId of sessionIds) {
+      await client.deleteSession(sessionId).catch(() => {
+        // Any other failure (an unknown session) is final.
+        if (this.client !== client) deleted = false;
+      });
+    }
+    return deleted;
   }
 
   private applyStep(flow: ActiveFlow, step: AuthLoginStep): void {

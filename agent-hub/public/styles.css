@@ -859,6 +859,16 @@ details > summary {
   background: var(--bg-elev-2);
   border: 1px solid var(--border-muted);
 }
+.skill-chip.loaded {
+  color: var(--success);
+  background: var(--success-muted);
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border-muted));
+}
+.skill-chip.required:not(.loaded) {
+  color: var(--warning);
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--border-muted));
+}
 .profile-chip {
   display: inline-block;
   margin: 0 4px 2px 0;
@@ -3918,4 +3928,102 @@ details > summary {
   .chat-setup {
     grid-template-columns: 1fr;
   }
+}
+/* ---- Retrospective ---------------------------------------------------------------------------- */
+.retro-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.retro-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--violet-muted);
+  font-size: 13px;
+}
+.retro-card .spinner,
+.retro-error {
+  margin: 12px 0 0;
+}
+.retro-summary {
+  margin-top: 12px;
+}
+.retro-how {
+  margin: 8px 0 12px;
+  padding-left: 18px;
+}
+.retro-how li + li {
+  margin-top: 4px;
+}
+.retro-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+}
+.retro-metric {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border-muted);
+}
+.retro-metric-value {
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.retro-hint {
+  margin: 12px 0 0;
+}
+.retro-group {
+  margin-top: 18px;
+}
+.retro-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+.retro-group-title .count {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  font-weight: 500;
+}
+.retro-candidate .comment-head {
+  flex-wrap: wrap;
+}
+.retro-candidate.retro-high {
+  border-left-color: var(--danger);
+}
+.retro-candidate.retro-medium {
+  border-left-color: var(--warning);
+}
+.retro-candidate.is-accepted {
+  background: color-mix(in srgb, var(--success-muted) 55%, var(--bg-elev));
+}
+.retro-candidate.is-rejected {
+  opacity: 0.6;
+}
+.retro-candidate.is-rejected:hover {
+  opacity: 1;
+}
+.retro-title {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.retro-artifact {
+  margin: 6px 0 2px;
+}
+.retro-evidence {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.retro-evidence li + li {
+  margin-top: 3px;
 }

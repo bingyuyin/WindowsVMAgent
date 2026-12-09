@@ -138,6 +138,31 @@ export const submitChangePlan =
 /** A turn that never finishes on its own (until the manager aborts it). */
 export const hang: Step = () => new Promise<void>(() => {});
 
+let toolCalls = 0;
+
+/** The agent runs a tool successfully: the skill tool (`skill`), or a read of a file in its worktree (`file`). */
+const runTool =
+  (name: string, target: { skill?: string; file?: string }): Step =>
+  (spec) => {
+    const id = `call-${++toolCalls}`;
+    const file = target.file ? path.join(spec.workingDirectory, target.file) : undefined;
+    spec.observer.onToolStart({ id, name, label: name, subAgent: false, ...(target.skill ? { skill: target.skill } : {}), ...(file ? { file } : {}) });
+    spec.observer.onToolDone({ id, name, success: true });
+  };
+
+/** The agent loads a skill with the skill tool. */
+export const loadSkill = (skill: string): Step => runTool("skill", { skill });
+
+/** The runtime reports a skill the agent invoked (its `skill.invoked` event), without a tool call the hub watched. */
+export const invokeSkill =
+  (name: string): Step =>
+  (spec) => {
+    spec.observer.onSkill?.({ name, path: "" });
+  };
+
+/** The agent reads a repository file (e.g. a skill's SKILL.md) with the view tool. */
+export const viewFile = (file: string): Step => runTool("view", { file });
+
 // ---- Code review reviewers -------------------------------------------------------------------------
 
 type ReviewCommentStep = { severity: string; file?: string; line?: number; body: string };
@@ -272,6 +297,8 @@ export interface Harness {
   worktreesDir: string;
   /** Commands the manager ran to verify unit tests (with the default fake runner, which passes them all). */
   commands: Array<{ command: string; cwd: string }>;
+  /** Copilot sessions the hub deleted (e.g. a retrospective's, once it is over). */
+  deletedSessions: string[];
   /** Simulates signing the Copilot runtime in or out. */
   setReady(ready: boolean): void;
   /** Creates a runner as a restarted hub would (same store and driver). */
@@ -323,6 +350,7 @@ export function createHarness(script: Partial<Record<AgentRole, Step[]>>, option
   const worktreesDir = path.join(root, "data", "worktrees");
   let ready = options.ready ?? true;
   const commands: Harness["commands"] = [];
+  const deletedSessions: string[] = [];
   const runCommand: CommandRunner =
     options.runCommand ??
     (async (command, { cwd }) => {
@@ -333,7 +361,15 @@ export function createHarness(script: Partial<Record<AgentRole, Step[]>>, option
     new TaskRunner({
       store,
       bus,
-      runtime: { isReady: () => ready, deleteSessions: async () => {} },
+      runtime: {
+        isReady: () => ready,
+        deleteSessions: async (ids) => {
+          // Like the hub's runtime: nothing is deleted while it is not running.
+          if (!ready) return false;
+          deletedSessions.push(...ids);
+          return true;
+        },
+      },
       driver,
       worktreesDir,
       hubSkills: options.hubSkills,
@@ -352,6 +388,7 @@ export function createHarness(script: Partial<Record<AgentRole, Step[]>>, option
     repoPath,
     worktreesDir,
     commands,
+    deletedSessions,
     setReady: (value) => {
       ready = value;
     },
