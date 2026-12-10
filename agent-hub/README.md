@@ -851,6 +851,24 @@ routing map or other setup of its own: whatever the repository should change com
    to-do list** makes a to-do of it (for the task's repository, or for none when it improves Agent Hub)
    and accepts it. **Copy as Markdown** exports it, and chats about the task can discuss it. **Run
    again** replaces it.
+6. **Have an agent apply them.** **⬇ Repository .zip** and **⬇ Agent Hub .zip** download the
+   proposals of one level - those for the repository's agent setup and its CI, or those for Agent Hub
+   itself - as a folder for an agent to apply. Pick the proposals in the dialog; deferred and rejected
+   ones start unchecked. The folder (`T-012-retro-repository/` or `T-012-retro-agent-hub/`) holds:
+   - `APPLY.md` - the agent's instructions with the proposals in full: their files, changes, evidence and
+     your decisions; the rules to follow (one rule, one home; small always-loaded text; checks before
+     prose; coding standards where the code reviewer loads them, listed); how to validate and what to
+     report. For the repository it names the commit the retrospective read, so the agent can see what
+     changed since. For Agent Hub, paths are relative to the hub's folder and it validates with
+     `npm run typecheck` and `npm test`.
+   - `README.md` - what the folder holds and how to have an agent apply it.
+   - `proposals.json` - the proposals for tools.
+   - `.gitignore` - keeps the folder out of git when you extract it into a checkout.
+
+   Extract it into the root of a checkout and ask your agent to "apply the proposals in
+   `T-012-retro-repository/APPLY.md`" (in Copilot in VS Code or the Copilot CLI), or create an Agent
+   Hub task on the repository (for Agent Hub: on the repository that holds it) and paste `APPLY.md` as
+   its request. Downloading changes nothing on the hub.
 
 A retrospective runs alongside other tasks, keeps the task busy (it cannot be deleted or replaced by
 Data sync meanwhile) and can be stopped. The **Agents** page shows it at work (see
@@ -1046,6 +1064,7 @@ test output. Use a private repository.
 | `PATCH /api/tasks/:id/retro/candidates/:candidateId` | Triage a proposal (`decision`: `accepted`, `deferred`, `rejected`, or `null` to undo) |
 | `POST /api/tasks/:id/retro/candidates/:candidateId/todo` | Make a to-do of a proposal (for the task's repository, or none for Agent Hub's own) and accept it; returns `{ task, todo }` |
 | `GET /api/tasks/:id/retro/markdown` | The retrospective as Markdown |
+| `GET /api/tasks/:id/retro/zip?level=repo\|hub&proposals=R1,R3` | A level's proposals as a .zip for an agent to apply (`repo`: the repository's agent setup and CI; `hub`: Agent Hub). Without `proposals`, those not deferred or rejected |
 | `GET /api/agents/overview?taskId=&limit=` | Manager state and its recent messages with sub-agents |
 | `GET/POST /api/chats` · `GET/PATCH/DELETE /api/chats/:id` | Live chats: start one (`model`, optional `repoId`, `access`: `ask`, `read-only` or `allow-all`, optional `taskId`: the task to answer from, `text`: the first message); change its `title`, `model`, `access` (`allow-all` also allows the requests waiting for the user), `allowed` (`{ edits, commands }`) or `taskId` (`null` for none); delete it |
 | `POST /api/chats/:id/messages` · `POST /api/chats/:id/stop` | Send a message (`text`; `409` while the agent answers) / stop the answer |
@@ -1075,7 +1094,7 @@ src/
   agents/                 driver interface, Copilot SDK driver and chat sessions, prompts, submit tools, permission policies (sub-agents, chats)
   workflow/               runner (manager: queue, workspaces, monitoring, resume, review curation), engine (planning, sub-agent loops, unit-test gate, code review discussion, stuck-agent recovery), validation
   review/                 code review: targets (pull requests, branches), the reviewers' discussion rules, publishing (diff anchoring, GitHub CLI)
-  retro/                  retrospectives: evidence extraction and sanitizing, the retro agent's prompts and run, proposals and their triage
+  retro/                  retrospectives: evidence extraction and sanitizing, the retro agent's prompts and run, proposals, their triage and the .zip downloads to apply them
   http/                   dependency-free router, SSE, API routes, sandboxed document viewer
   build.ts                the hub's version, git commit and UI fingerprint (outdated pages are detected)
   chat.ts                 live chats: sessions (resumed after restarts), streaming, approvals, task context
@@ -1086,6 +1105,7 @@ src/
   git.ts                  task/agent workspaces: branches, worktrees, fast-forward, diffs
   shell.ts                runs unit test commands in the agents' shell (timeouts, stops silent runs and leftover processes)
   store.ts                local-disk persistence (per-entity JSON files, logs, migration)
+  zip.ts                  a small .zip writer (deflate, UTF-8 names), for the retrospective downloads
   repos.ts
 skills/                   bundled best-practice skills (SKILL.md)
 manual-skills/            skills only an explicit hub action loads, never a task's agent (retro)

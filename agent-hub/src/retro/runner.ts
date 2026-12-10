@@ -16,6 +16,8 @@ import {
   type TaskRetro,
 } from "../types.ts";
 import { CancelledError, errorMessage, firstLine, HttpError, nowIso, randomId, settledWithin, truncate } from "../util.ts";
+import { createZip } from "../zip.ts";
+import { isRetroLevel, pickProposals, retroBundle } from "./bundle.ts";
 import { collectEvidence, setupEvidence } from "./evidence.ts";
 import { NUDGE_RETRO, retroPrompt, retroSystemPrompt, type RetroEnvironment } from "./prompts.ts";
 import { normalizeRetro, retroTodo } from "./report.ts";
@@ -210,6 +212,23 @@ export class RetroRunner {
     candidate.decidedAt = nowIso();
     this.deps.publish(task);
     return task;
+  }
+
+  /**
+   * The proposals for the repository (its agent setup and CI) or for Agent Hub, as a .zip an agent can apply: the ones
+   * `proposals` names, by default those the user neither deferred nor rejected.
+   */
+  zip(task: Task, input: { level?: unknown; proposals?: unknown }): { fileName: string; data: Buffer; proposals: string[] } {
+    const retro = task.retro;
+    if (retro?.status !== "done") throw new HttpError(409, "The task has no finished retrospective");
+    if (!isRetroLevel(input.level)) throw new HttpError(400, "'level' must be repo (the repository's agent setup and CI) or hub (Agent Hub)");
+    const picked = pickProposals(retro, input.level, input.proposals);
+    const bundle = retroBundle(task, retro, input.level, picked, (todoId) => Boolean(this.deps.store.getTodo(todoId)));
+    const data = createZip(
+      bundle.files.map((file) => ({ path: file.path, data: file.content })),
+      new Date(retro.finishedAt ?? retro.startedAt),
+    );
+    return { fileName: bundle.fileName, data, proposals: picked.map((candidate) => candidate.id) };
   }
 
   async idle(): Promise<void> {

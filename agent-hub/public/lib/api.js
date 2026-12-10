@@ -36,3 +36,28 @@ export const post = (url, body) => api("POST", url, body);
 export const put = (url, body) => api("PUT", url, body);
 export const patch = (url, body) => api("PATCH", url, body);
 export const del = (url, body) => api("DELETE", url, body);
+
+/** Saves a file the hub makes (a GET answered with an attachment) under the name the hub gives it; returns that name. */
+export async function download(url) {
+  const response = await fetch(url, { headers: uiBuild ? { "X-Hub-UI": uiBuild } : {} });
+  if (!response.ok) {
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      // not JSON
+    }
+    if (data?.reload) onOutdated?.();
+    const error = new Error(data?.error || `${response.status} ${response.statusText}`);
+    error.status = response.status;
+    throw error;
+  }
+  const blob = await response.blob();
+  const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") ?? "")?.[1] || "download";
+  const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  return name;
+}

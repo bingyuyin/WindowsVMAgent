@@ -12,14 +12,16 @@ import { DataSync } from "../src/datasync.ts";
 import { createApiRouter } from "../src/http/api.ts";
 import { createHttpServer } from "../src/http/server.ts";
 import type { RepoService } from "../src/repos.ts";
+import { pickProposals, retroBundle } from "../src/retro/bundle.ts";
 import { collectEvidence, sanitize } from "../src/retro/evidence.ts";
 import { normalizeRetro } from "../src/retro/report.ts";
 import { HUB_READ_ROOTS } from "../src/retro/runner.ts";
 import { buildTaskMaterial } from "../src/taskContext.ts";
 import { TodoService } from "../src/todos.ts";
-import type { CodingStandards, Task, TaskEvent } from "../src/types.ts";
+import type { AgentRole, CodingStandards, RetroCandidate, RetroCategory, RetroTarget, Task, TaskEvent, TaskRetro } from "../src/types.ts";
+import { HttpError } from "../src/util.ts";
 import { summarizeTask, type TaskSummary } from "../src/workflow/summary.ts";
-import { createHarness, git, hang, steps, submitReview, submitWork, waitFor, writeFile, type Step } from "./helpers.ts";
+import { createHarness, git, hang, readZip, steps, submitReview, submitWork, waitFor, writeFile, type Step } from "./helpers.ts";
 
 type Candidate = RetroSubmissionInput["candidates"][number];
 
@@ -449,6 +451,192 @@ describe("retrospective evidence", () => {
   });
 });
 
+describe("retrospective downloads", () => {
+  const proposal = (id: string, target: RetroTarget, extra: Partial<RetroCandidate> = {}): RetroCandidate => ({
+    id,
+    severity: "medium",
+    category: "standards",
+    target,
+    fixType: "rule",
+    artifact: target === "hub" ? "skills/code-review/SKILL.md" : ".github/skills/naming/SKILL.md",
+    title: `Proposal ${id}`,
+    proposal: `Change it for ${id}.`,
+    evidence: [{ role: "code-reviewer", note: `C1 for ${id}` }],
+    expectedEffect: "A round less",
+    ...extra,
+  });
+  const retroOf = (candidates: RetroCandidate[], extra: Partial<TaskRetro> = {}): TaskRetro => ({
+    status: "done",
+    model: "fake-retro",
+    startedAt: "2026-12-10T10:00:00.000Z",
+    finishedAt: "2026-12-10T10:05:00.000Z",
+    sha: "a".repeat(40),
+    summary: "The reviewer asked for the same rule twice.\nIt is in no file it loads.",
+    gaps: [],
+    candidates,
+    toolCalls: 0,
+    usage: { inputTokens: 0, outputTokens: 0, premiumRequests: 0, modelCalls: 0 },
+    ...extra,
+  });
+  const fails = (work: () => unknown, status: number, message: RegExp) =>
+    assert.throws(work, (error: unknown) => error instanceof HttpError && error.status === status && message.test(error.message));
+  const ids = (list: readonly RetroCandidate[]) => list.map((candidate) => candidate.id);
+
+  test("a download holds one level's proposals: by default those not deferred or rejected, or the ones named", () => {
+    const retro = retroOf([
+      proposal("R1", "repo", { decision: "accepted" }),
+      proposal("R2", "hub"),
+      proposal("R3", "ci", { decision: "deferred" }),
+      proposal("R4", "repo", { decision: "rejected" }),
+      proposal("R5", "ci"),
+    ]);
+    assert.deepEqual(ids(pickProposals(retro, "repo", undefined)), ["R1", "R5"], "the repository's agent setup and its CI");
+    assert.deepEqual(ids(pickProposals(retro, "repo", " ")), ["R1", "R5"]);
+    assert.deepEqual(ids(pickProposals(retro, "repo", " r4, R3 ,r4")), ["R3", "R4"], "named ones, in the retrospective's order, once each");
+    assert.deepEqual(ids(pickProposals(retro, "hub", ["R2"])), ["R2"]);
+    fails(() => pickProposals(retro, "hub", "R1"), 400, /^R1 is a proposal for the repository or its CI, not for Agent Hub$/);
+    fails(() => pickProposals(retro, "repo", "R1,R2"), 400, /^R2 is a proposal for Agent Hub, not for the repository or its CI$/);
+    fails(() => pickProposals(retro, "repo", "R9"), 404, /^The retrospective has no proposal R9$/);
+    fails(() => pickProposals(retro, "repo", 5), 400, /'proposals' must name proposals/);
+    fails(() => pickProposals(retroOf([proposal("R1", "ci", { decision: "rejected" })]), "repo", undefined), 409, /Every proposal for the repository or its CI was deferred or rejected: name the ones to download/);
+    fails(() => pickProposals(retroOf([proposal("R1", "repo")]), "hub", undefined), 409, /The retrospective has no proposals for Agent Hub/);
+  });
+
+  test("the folder holds the agent's instructions with the proposals in full, a README, the proposals as JSON and a .gitignore", () => {
+    const retro = retroOf(
+      [
+        proposal("R1", "repo", {
+          severity: "high",
+          decision: "accepted",
+          netLines: -3,
+          todoId: "TD-3",
+          dedupe: "vmagent-guidelines",
+          proposal: "# Rules\n\nAdd it:\n\n```md\n# kept as written\n```",
+          evidence: [{ role: "code-reviewer", task: "T-004", note: "C1 asked\nfor it" }, { seq: 7, note: "The coder never read it" }],
+        }),
+        proposal("R2", "hub", { category: "tool-economy", fixType: "script" }),
+        proposal("R3", "ci", { decision: "deferred" }),
+        proposal("R4", "ci", { category: "checks", fixType: "check", artifact: "docs/`odd`.yml", title: "Run the\nlinter", todoId: "TD-9" }),
+      ],
+      {
+        standards: {
+          source: "reviewer-profile",
+          via: [".github/agents/code-reviewer.agent.md"],
+          locations: [
+            { path: ".github/skills/naming/SKILL.md", kind: "skill", skill: "naming", exists: true, description: "Naming rules" },
+            { path: "mined.md", kind: "file", exists: true, generated: true },
+          ],
+          reviewerInstructions: [".github/instructions/review.instructions.md"],
+          checks: { configs: [], pipelines: [] },
+        },
+      },
+    );
+    const task = { id: "T-012", title: "Add\nthe cache", repoName: "sample" };
+    const bundle = retroBundle(task, retro, "repo", pickProposals(retro, "repo", undefined), (todoId) => todoId === "TD-3");
+    const folder = "T-012-retro-repository";
+    assert.deepEqual(
+      [bundle.fileName, bundle.folder, bundle.files.map((file) => file.path)],
+      [`${folder}.zip`, folder, [`${folder}/README.md`, `${folder}/APPLY.md`, `${folder}/proposals.json`, `${folder}/.gitignore`]],
+    );
+    const [readme, apply, json, gitignore] = bundle.files.map((file) => file.content) as [string, string, string, string];
+
+    assert.match(apply, /^# Apply the retrospective's proposals to sample\n\nAgent Hub's retrospective of task T-012 \("Add the cache"\) looked back/);
+    assert.match(apply, /The 2 proposals below change \*\*the agent setup and the CI of the repository sample\*\*; the user picked them for you to apply\./);
+    assert.match(apply, /The retrospective read the repository at commit `a{40}`\./);
+    assert.match(apply, /`git log --oneline a{10}\.\.HEAD -- <file>`/);
+    assert.match(apply, /\*\*Coding standards go where the code reviewer loads them\*\* \(see below\)/);
+    assert.match(
+      apply,
+      /## Where this repository keeps its coding standards\n\nFound by Agent Hub: named in the code reviewer's agent profile `\.github\/agents\/code-reviewer\.agent\.md`\.\n\n- `\.github\/skills\/naming\/SKILL\.md` \(skill `naming`\) - Naming rules\n- `mined\.md` - generated: check it for duplicates; change what generates it, not the file\n- The code reviewer also loads these instruction files: `\.github\/instructions\/review\.instructions\.md`\n/,
+    );
+    // The proposal's own headings sit under its section; a code block stays as written.
+    assert.ok(
+      apply.includes(
+        [
+          "### R1 · Proposal R1",
+          "",
+          "- **Change:** `.github/skills/naming/SKILL.md` (the repository's agent setup)",
+          "- **Kind:** coding standards · rule · high severity",
+          "- **Net change:** -3 lines of steering text",
+          "- **Related:** vmagent-guidelines",
+          "- **The user's decision:** accepted",
+          "- **Also on Agent Hub's to-do list** as TD-3: make the change once.",
+          "",
+          "#### Rules",
+          "",
+          "Add it:",
+          "",
+          "```md",
+          "# kept as written",
+          "```",
+          "",
+          "**Expected effect:** A round less",
+          "",
+          "**Evidence** (from the task's record):",
+          "",
+          "- Code reviewer (task T-004): C1 asked for it",
+          "- Task (event #7): The coder never read it",
+        ].join("\n"),
+      ),
+      apply,
+    );
+    assert.match(
+      apply,
+      /### R4 · Run the linter\n\n- \*\*Change:\*\* ``docs\/`odd`\.yml`` \(the repository's CI\)\n- \*\*Kind:\*\* automated checks · check · medium severity\n- \*\*The user's decision:\*\* undecided\n\nChange it for R4\./,
+      "a to-do no longer on the list is not mentioned",
+    );
+    assert.doesNotMatch(apply, /### R2|### R3/, "neither Agent Hub's proposals nor the deferred one");
+
+    assert.match(readme, /^# T-012 retrospective: proposals for sample \(its agent setup and CI\)\n/);
+    assert.match(readme, /This folder holds the 2 proposals you picked for the repository's agent setup and its CI:\n\n- R1 \(high\) Proposal R1 - `\.github\/skills\/naming\/SKILL\.md` - accepted\n- R4 \(medium\) Run the linter - ``docs\/`odd`\.yml`` - undecided\n\nLeft out: R3 \(deferred\)\.\n/);
+    assert.match(readme, /> The reviewer asked for the same rule twice\.\n> It is in no file it loads\./);
+    assert.match(readme, /It holds one folder, `T-012-retro-repository`, whose `\.gitignore` keeps it out of commits\. Then ask the agent:\n\n {2}> Apply the proposals in `T-012-retro-repository\/APPLY\.md`\./);
+    assert.match(readme, /create a task on sample and paste the contents of `APPLY\.md` as its request/);
+    assert.equal(gitignore, "# Keeps this folder out of git: delete it once the proposals are applied.\n*\n");
+
+    const data = JSON.parse(json) as Record<string, any>;
+    assert.deepEqual(
+      [data.format, data.level, data.task, data.retrospective.commit, data.codingStandards.source, data.leftOut],
+      ["agent-hub-retro-proposals/1", "repo", { id: "T-012", title: "Add\nthe cache", repository: "sample" }, "a".repeat(40), "reviewer-profile", [{ id: "R3", title: "Proposal R3", decision: "deferred" }]],
+    );
+    assert.deepEqual(data.proposals[0], {
+      id: "R1",
+      severity: "high",
+      category: "standards",
+      target: "repo",
+      fixType: "rule",
+      artifact: ".github/skills/naming/SKILL.md",
+      title: "Proposal R1",
+      proposal: "# Rules\n\nAdd it:\n\n```md\n# kept as written\n```",
+      expectedEffect: "A round less",
+      netLines: -3,
+      related: "vmagent-guidelines",
+      evidence: [
+        { agent: "code-reviewer", task: "T-004", note: "C1 asked\nfor it" },
+        { event: 7, note: "The coder never read it" },
+      ],
+      decision: "accepted",
+      todo: "TD-3",
+    });
+
+    // Agent Hub's own: paths relative to its folder, validated with its tests; no coding standards of the repository.
+    const hub = retroBundle({ ...task, id: "../../T-012" }, retro, "hub", pickProposals(retro, "hub", undefined));
+    assert.deepEqual([hub.fileName, hub.files[1]!.path], ["T-012-retro-agent-hub.zip", "T-012-retro-agent-hub/APPLY.md"], "the task's id never leaves the folder");
+    const hubApply = hub.files[1]!.content;
+    assert.match(hubApply, /^# Apply the retrospective's proposals to Agent Hub\n/);
+    assert.match(hubApply, /\("Add the cache", on the repository sample\)[^\n]*The proposal below changes \*\*Agent Hub itself\*\* \(its skills, the prompts it gives each role, its tools and workflow\); the user picked it for you to apply\./);
+    assert.match(hubApply, /Paths are relative to the Agent Hub folder: the one holding its `package\.json` \(`copilot-agent-hub`\), `agent-hub\/` in its repository\./);
+    assert.match(hubApply, /4\. Validate in the Agent Hub folder: `npm run typecheck`, the tests that cover the change \(`node --test test\/<file>\.test\.ts`\), then `npm test`\./);
+    assert.match(hubApply, /### R2 · Proposal R2\n\n- \*\*Change:\*\* `skills\/code-review\/SKILL\.md` \(Agent Hub\)\n- \*\*Kind:\*\* tool economy · script · medium severity\n/);
+    assert.doesNotMatch(hubApply, /coding standards|git log/);
+    assert.match(hub.files[0]!.content, /create a task on the repository that holds Agent Hub \(register it on the Repositories page first\)/);
+    // A record another hub's Data sync sent may hold names that are no labels of ours.
+    const odd = retroOf([proposal("R1", "hub", { category: "constructor" as RetroCategory, evidence: [{ role: "toString" as AgentRole, note: "odd" }] })]);
+    const oddApply = retroBundle(task, odd, "hub", pickProposals(odd, "hub", undefined)).files[1]!.content;
+    assert.match(oddApply, /- \*\*Kind:\*\* constructor · rule · medium severity\n[\s\S]*\n- Task: odd\n/);
+  });
+});
+
 describe("retrospectives of tasks", () => {
   test("looks back on a finished task: a confined agent reads sanitized evidence, and its ranked proposals wait for the user's triage", async () => {
     let seen: {
@@ -694,6 +882,7 @@ describe("retrospectives of tasks", () => {
       h.runner.cancelRetro(task.id);
       await h.runner.idle();
       assert.deepEqual([task.retro?.status, task.retro?.error], ["cancelled", undefined]);
+      assert.throws(() => h.runner.retroZip(task.id, { level: "repo" }), /The task has no finished retrospective/);
       assert.equal(task.retro?.model, "fake-author", "the manager's model by default (the author model when none is set)");
       assert.throws(() => h.runner.cancelRetro(task.id), /No retrospective of this task is running/);
       assert.equal(fs.readdirSync(path.join(h.worktreesDir, "retro")).length, 0, "its checkout is gone");
@@ -844,6 +1033,39 @@ describe("retrospectives of tasks", () => {
       assert.equal(hubTodo.json.todo.repoId, undefined, "Agent Hub's own improvements are for no repository of the task");
       const markdown = await call("GET", `/api/tasks/${id}/retro/markdown`);
       assert.match(markdown.json.markdown, /### R1: Index the parser[\s\S]*accepted \(TD-\d+\)/);
+
+      // Each level's proposals download as a .zip for an agent to apply.
+      const zip = async (query: string) => {
+        const response = await fetch(`http://127.0.0.1:${port}/api/tasks/${id}/retro/zip${query}`);
+        return { status: response.status, type: response.headers.get("content-type"), name: response.headers.get("content-disposition"), body: Buffer.from(await response.arrayBuffer()) };
+      };
+      const repoZip = await zip("?level=repo");
+      assert.equal(repoZip.status, 200, repoZip.body.toString());
+      assert.deepEqual([repoZip.type, repoZip.name], ["application/zip", `attachment; filename="${id}-retro-repository.zip"`]);
+      const repoFiles = readZip(repoZip.body);
+      assert.deepEqual(
+        repoFiles.map((file) => file.path),
+        ["README.md", "APPLY.md", "proposals.json", ".gitignore"].map((name) => `${id}-retro-repository/${name}`),
+      );
+      const repoApply = repoFiles[1]!.data.toString("utf8");
+      assert.match(repoApply, new RegExp(`### R1 · Index the parser\\n[\\s\\S]*Also on Agent Hub's to-do list\\*\\* as ${repoTodo.json.todo.id}: make the change once\\.`));
+      assert.doesNotMatch(repoApply, /Shorter coder prompt/);
+      const hubZip = await zip("?level=hub");
+      assert.equal(hubZip.name, `attachment; filename="${id}-retro-agent-hub.zip"`);
+      assert.match(readZip(hubZip.body)[1]!.data.toString("utf8"), /### R2 · Shorter coder prompt/);
+      const refused = async (query: string, status: number, message: RegExp) => {
+        const response = await zip(query);
+        assert.equal(response.status, status, query);
+        assert.match(JSON.parse(response.body.toString("utf8")).error, message, query);
+      };
+      await refused("?level=hub&proposals=R1", 400, /R1 is a proposal for the repository or its CI, not for Agent Hub/);
+      await refused("?level=repo&proposals=R7", 404, /The retrospective has no proposal R7/);
+      await refused("", 400, /'level' must be repo/);
+      await refused("?level=everything", 400, /'level' must be repo/);
+      // A rejected proposal is left out unless it is named.
+      await call("PATCH", `/api/tasks/${id}/retro/candidates/R2`, { decision: "rejected" });
+      await refused("?level=hub", 409, /Every proposal for Agent Hub was deferred or rejected/);
+      assert.equal((await zip("?level=hub&proposals=r2")).status, 200);
       assert.equal((await call("POST", `/api/tasks/${id}/retro/cancel`)).status, 409);
       assert.equal((await call("PATCH", `/api/tasks/${id}/retro/candidates/R7`, { decision: "accepted" })).status, 404);
     } finally {

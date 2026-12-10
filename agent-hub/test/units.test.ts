@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,6 +48,8 @@ import {
   reviewRequestIn,
   reviewTargetIn,
 } from "../src/workflow/submissions.ts";
+import { createZip } from "../src/zip.ts";
+import { readZip } from "./helpers.ts";
 
 const cwd = path.resolve("/work/tree");
 const author = { readOnly: false, workingDirectory: cwd };
@@ -945,6 +948,41 @@ describe("coding standards", () => {
     assert.doesNotMatch(contextBlock({ ...base, standards: { ...standards, source: "reviewer-profile" } }, "code-reviewer"), /Coding standards/);
     const none: CodingStandards = { source: "default", locations: [{ path: "CODING_STANDARDS.md", kind: "file", exists: false }], checks: { configs: [], pipelines: [] } };
     assert.match(contextBlock({ ...base, standards: none }, "coder"), /No repository-specific guidance was found/);
+  });
+});
+
+describe("zip archives", () => {
+  test("hold the files deflated (stored when that is no smaller) under UTF-8 names, and refuse paths that leave the archive", () => {
+    const text = "Name constants in upper case.\n".repeat(200);
+    const noise = randomBytes(2000);
+    const archive = createZip(
+      [
+        { path: "T-1-retro-repository/APPLY.md", data: text },
+        { path: "T-1-retro-repository/données/é.md", data: "ü\n" },
+        { path: "T-1-retro-repository/noise.bin", data: noise },
+        { path: "T-1-retro-repository/.gitignore", data: "" },
+      ],
+      new Date(2026, 11, 10, 15, 4, 31),
+    );
+    const files = readZip(archive);
+    assert.deepEqual(
+      files.map((file) => [file.path, file.method, file.data.length]),
+      [
+        ["T-1-retro-repository/APPLY.md", 8, text.length],
+        ["T-1-retro-repository/données/é.md", 0, 3],
+        ["T-1-retro-repository/noise.bin", 0, 2000],
+        ["T-1-retro-repository/.gitignore", 0, 0],
+      ],
+    );
+    assert.equal(files[0]!.data.toString("utf8"), text);
+    assert.ok(files[2]!.data.equals(noise));
+    assert.ok(archive.length < text.length, "the text is deflated");
+    assert.deepEqual([files[0]!.time, files[0]!.day], [(15 << 11) | (4 << 5) | 15, ((2026 - 1980) << 9) | (12 << 5) | 10], "local time, in two-second steps");
+    assert.equal(readZip(createZip([{ path: "a.md", data: "a" }], new Date(1970, 0, 1)))[0]!.day, (1 << 5) | 1, "dates before 1980 become 1980-01-01");
+    for (const bad of ["../a.md", "/a.md", "a\\b.md", "C:/a.md", "a//b.md", "a/./b.md", "a/../b.md", ""]) {
+      assert.throws(() => createZip([{ path: bad, data: "x" }]), /Not a relative path for a zip archive/, bad);
+    }
+    assert.throws(() => createZip([{ path: "a.md", data: "1" }, { path: "a.md", data: "2" }]), /Two files with one path/);
   });
 });
 

@@ -275,6 +275,20 @@ export function createApiRouter(deps: ApiDeps): Router {
     const todo = todos.create(runner.retroTodo(params.id!, params.candidateId!));
     return { task: runner.linkRetroTodo(params.id!, params.candidateId!, todo.id), todo };
   });
+  router.get(
+    "/api/tasks/:id/retro/zip",
+    ({ res, params, url }) => {
+      const zip = runner.retroZip(params.id!, { level: url.searchParams.get("level") ?? undefined, proposals: url.searchParams.get("proposals") ?? undefined });
+      res.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="${zip.fileName}"`,
+        "Content-Length": zip.data.length,
+        "Cache-Control": "no-store",
+      });
+      res.end(zip.data);
+    },
+    { raw: true },
+  );
 
   const documentRound = (url: URL) => {
     const round = Number(url.searchParams.get("round"));

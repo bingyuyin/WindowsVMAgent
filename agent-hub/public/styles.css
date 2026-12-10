@@ -4050,6 +4050,21 @@ details > summary {
 .retro-history {
   margin: 8px 0 0;
 }
+.retro-pick {
+  display: grid;
+  gap: 6px;
+  max-height: 50vh;
+  overflow: auto;
+}
+.retro-pick-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.retro-pick-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .standards p {
   margin: 4px 0;
 }

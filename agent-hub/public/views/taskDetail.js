@@ -1,4 +1,4 @@
-import { del, get, patch, post, put } from "../lib/api.js";
+import { del, download, get, patch, post, put } from "../lib/api.js";
 import {
   agentStatusInfo,
   chip,
@@ -176,6 +176,23 @@ const RETRO_DECISIONS = [
   ["accepted", "Accept"],
   ["deferred", "Defer"],
   ["rejected", "Reject"],
+];
+/** The retrospective's downloads: the proposals for the repository (its agent setup and CI), and those for Agent Hub. */
+const RETRO_LEVELS = [
+  {
+    level: "repo",
+    targets: ["repo", "ci"],
+    label: "Repository",
+    title: "Download the repository's proposals",
+    about: (task) => `For an agent working in ${task.repoName}: the proposals for its agent setup and its CI that you pick.`,
+  },
+  {
+    level: "hub",
+    targets: ["hub"],
+    label: "Agent Hub",
+    title: "Download Agent Hub's proposals",
+    about: () => "For an agent working on Agent Hub: the proposals for its skills, prompts, tools and workflow that you pick.",
+  },
 ];
 /** A task can be looked back on once it has finished, when agents worked on it. */
 const canLookBack = (task) => !ACTIVE.includes(task.status) && Boolean(task.agents?.length || task.sessions?.length);
@@ -3722,6 +3739,20 @@ export function taskDetailView(root, { params }) {
           ? h("button", { class: "btn btn-sm btn-danger-outline", disabled: retroBusy, onclick: stopRetro }, "Stop")
           : [
               retro.status === "done" ? h("button", { class: "btn btn-sm", disabled: retroBusy, onclick: copyRetro }, "Copy as Markdown") : null,
+              retro.status === "done"
+                ? RETRO_LEVELS.filter(({ targets }) => retro.candidates.some((candidate) => targets.includes(candidate.target))).map(({ level, label }) =>
+                    h(
+                      "button",
+                      {
+                        class: "btn btn-sm",
+                        disabled: retroBusy,
+                        title: `Download ${level === "hub" ? "Agent Hub's" : `${task.repoName}'s`} proposals as a .zip that an agent can apply`,
+                        onclick: () => downloadRetro(level),
+                      },
+                      `⬇ ${label} .zip`,
+                    ),
+                  )
+                : null,
               h(
                 "button",
                 {
@@ -3776,7 +3807,7 @@ export function taskDetailView(root, { params }) {
             "p",
             { class: "muted small retro-hint" },
             retro.candidates.length
-              ? `${retro.candidates.length} proposal${retro.candidates.length === 1 ? "" : "s"}, most severe first${decided ? ` · ${decided} decided` : ""}. Accept, defer or reject each; make a to-do of the ones to carry out.`
+              ? `${retro.candidates.length} proposal${retro.candidates.length === 1 ? "" : "s"}, most severe first${decided ? ` · ${decided} decided` : ""}. Accept, defer or reject each; make a to-do of the ones to carry out, or download them as a .zip for an agent to apply.`
               : "No proposals: the agent found nothing in this run worth changing.",
           )
         : null,
@@ -3999,6 +4030,60 @@ export function taskDetailView(root, { params }) {
     try {
       const { markdown } = await get(retroUrl("/markdown"));
       await copyText(markdown);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  /** Downloads the proposals of a level the user picks (not the deferred or rejected ones, to begin with) as a .zip. */
+  async function downloadRetro(level) {
+    const { targets, title, about } = RETRO_LEVELS.find((entry) => entry.level === level);
+    const candidates = (task.retro?.candidates ?? []).filter((candidate) => targets.includes(candidate.target));
+    if (!candidates.length) return;
+    const picks = candidates.map((candidate) => ({
+      candidate,
+      box: h("input", { type: "checkbox", checked: candidate.decision !== "deferred" && candidate.decision !== "rejected" }),
+    }));
+    const ok = await confirmDialog({
+      title,
+      wide: true,
+      body: h(
+        "div",
+        { class: "stack" },
+        h(
+          "p",
+          {},
+          about(task),
+          " The .zip holds the agent's instructions with the proposals in full (APPLY.md), a README on how to have an agent apply them, and the proposals as JSON.",
+        ),
+        h(
+          "div",
+          { class: "retro-pick", role: "group", "aria-label": "Proposals to download" },
+          picks.map(({ candidate, box }) =>
+            h(
+              "label",
+              { class: "retro-pick-item" },
+              box,
+              h("span", { class: "mono" }, candidate.id),
+              chip(candidate.severity, RETRO_SEVERITY[candidate.severity] ?? "neutral"),
+              h("span", { class: "retro-pick-title" }, candidate.title),
+              h("span", { class: "muted small" }, candidate.decision ?? "undecided"),
+            ),
+          ),
+        ),
+        h("p", { class: "muted small" }, "Deferred and rejected proposals start unchecked."),
+      ),
+      confirmText: "Download .zip",
+    });
+    if (!ok) return;
+    const ids = picks.filter(({ box }) => box.checked).map(({ candidate }) => candidate.id);
+    if (!ids.length) {
+      toast("Pick at least one proposal to download", "error");
+      return;
+    }
+    try {
+      const name = await download(retroUrl(`/zip?level=${level}&proposals=${encodeURIComponent(ids.join(","))}`));
+      toast(`Downloaded ${name}`, "success");
     } catch (error) {
       toast(error.message, "error");
     }

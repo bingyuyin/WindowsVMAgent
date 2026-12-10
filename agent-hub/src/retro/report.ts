@@ -200,9 +200,10 @@ const SECTIONS: ReadonlyArray<readonly [RetroTarget, string]> = [
   ["hub", "Agent Hub"],
 ];
 
-const evidenceLine = (ref: RetroEvidenceRef) => {
+/** One piece of evidence, in a line (it tolerates a record another hub's Data sync sent with fields missing). */
+export const evidenceLine = (ref: RetroEvidenceRef) => {
   const where = [ref.task ? `task ${ref.task}` : "", ref.seq ? `event #${ref.seq}` : ""].filter(Boolean).join(", ");
-  return `${ref.role ? ROLE_LABELS[ref.role] : "Task"}${where ? ` (${where})` : ""}: ${ref.note}`;
+  return `${(ref.role && Object.hasOwn(ROLE_LABELS, ref.role) && ROLE_LABELS[ref.role]) || "Task"}${where ? ` (${where})` : ""}: ${String(ref.note ?? "")}`;
 };
 
 /** Where a coding-standards rule may go, for the retro agent to fix a proposal aimed elsewhere. */

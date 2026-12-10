@@ -839,6 +839,11 @@ export class TaskRunner {
     return this.retros.linkTodo(this.get(id), candidateId, todoId);
   }
 
+  /** The retrospective's proposals for the repository (`level` repo) or for Agent Hub (hub), as a .zip to apply. */
+  retroZip(id: string, input: { level?: unknown; proposals?: unknown }): { fileName: string; data: Buffer; proposals: string[] } {
+    return this.retros.zip(this.get(id), input);
+  }
+
   retroAsMarkdown(id: string): { markdown: string } {
     const task = this.get(id);
     if (!task.retro || task.retro.status === "running") throw new HttpError(409, "The task has no finished retrospective");

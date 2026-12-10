@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import type {
   AgentDriver,
   AgentHandle,
@@ -438,4 +439,60 @@ export function featureBranch(h: Harness, branch: string, files: Record<string, 
   const sha = git(h.repoPath, "rev-parse", "HEAD");
   git(h.repoPath, "checkout", "-q", "main");
   return sha;
+}
+
+export interface ZipFile {
+  path: string;
+  data: Buffer;
+  /** 0: stored, 8: deflated. */
+  method: number;
+  /** DOS time and date. */
+  time: number;
+  day: number;
+}
+
+/** Reads a .zip archive back, checking its structure: signatures, the central directory against the local headers, CRCs and sizes. */
+export function readZip(archive: Buffer): ZipFile[] {
+  const end = archive.length - 22;
+  if (archive.readUInt32LE(end) !== 0x06054b50) throw new Error("No end of central directory record");
+  const count = archive.readUInt16LE(end + 10);
+  if (archive.readUInt16LE(end + 8) !== count) throw new Error("Entry counts disagree");
+  const size = archive.readUInt32LE(end + 12);
+  let at = archive.readUInt32LE(end + 16);
+  if (at + size !== end) throw new Error("The central directory is not where the end record says");
+  const files: ZipFile[] = [];
+  for (let index = 0; index < count; index++) {
+    if (archive.readUInt32LE(at) !== 0x02014b50) throw new Error(`No central directory header at ${at}`);
+    const [flags, method, time, day] = [8, 10, 12, 14].map((offset) => archive.readUInt16LE(at + offset)) as [number, number, number, number];
+    const [crc, compressed, length] = [16, 20, 24].map((offset) => archive.readUInt32LE(at + offset)) as [number, number, number];
+    const [nameLength, extraLength, commentLength] = [28, 30, 32].map((offset) => archive.readUInt16LE(at + offset)) as [number, number, number];
+    const local = archive.readUInt32LE(at + 42);
+    const name = archive.subarray(at + 46, at + 46 + nameLength);
+    if (!(flags & 0x0800)) throw new Error("The name is not marked UTF-8");
+    if (archive.readUInt32LE(local) !== 0x04034b50) throw new Error(`No local header at ${local}`);
+    const localName = archive.readUInt16LE(local + 26);
+    if (!archive.subarray(local + 30, local + 30 + localName).equals(name)) throw new Error("Local and central names differ");
+    for (const [offset, expected] of [
+      [8, method],
+      [10, time],
+      [12, day],
+    ] as const) {
+      if (archive.readUInt16LE(local + offset) !== expected) throw new Error(`Local header field ${offset} differs`);
+    }
+    for (const [offset, expected] of [
+      [14, crc],
+      [18, compressed],
+      [22, length],
+    ] as const) {
+      if (archive.readUInt32LE(local + offset) !== expected) throw new Error(`Local header field ${offset} differs`);
+    }
+    const start = local + 30 + localName + archive.readUInt16LE(local + 28);
+    const body = archive.subarray(start, start + compressed);
+    const data = method === 8 ? zlib.inflateRawSync(body) : method === 0 ? Buffer.from(body) : null;
+    if (!data) throw new Error(`Unknown compression method ${method}`);
+    if (data.length !== length || zlib.crc32(data) !== crc) throw new Error(`${name.toString("utf8")}: wrong size or CRC`);
+    files.push({ path: name.toString("utf8"), data, method, time, day });
+    at += 46 + nameLength + extraLength + commentLength;
+  }
+  return files;
 }
