@@ -4047,3 +4047,13 @@ details > summary {
 .retro-evidence li + li {
   margin-top: 3px;
 }
+.retro-history {
+  margin: 8px 0 0;
+}
+.standards p {
+  margin: 4px 0;
+}
+.repo-standards-found {
+  border-top: 1px solid var(--border-muted);
+  padding-top: 8px;
+}

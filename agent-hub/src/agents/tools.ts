@@ -424,7 +424,11 @@ export const submitRetroSchema = {
             description: "repo: the repository's agent setup (instructions, profiles, skills, docs). ci: its pipelines and checks. hub: Agent Hub's skills, prompts and workflow.",
           },
           fix_type: { type: "string", enum: ["check", "rule", "pointer", "delete", "access", "script"] },
-          artifact: { type: "string", description: "The file to change or create: repository-relative for repo and ci, hub-relative (e.g. skills/code-review/SKILL.md) for hub." },
+          artifact: {
+            type: "string",
+            description:
+              "The file to change or create: repository-relative for repo and ci, hub-relative (e.g. skills/code-review/SKILL.md) for hub. A coding-standards rule (category standards, fix_type rule) goes in one of the places the prompt lists as where the code reviewer loads its standards.",
+          },
           title: { type: "string", description: "The change in one line." },
           proposal: { type: "string", description: "What to change, at the level of a diff: what to add, move or delete (markdown)." },
           evidence: {
@@ -434,7 +438,8 @@ export const submitRetroSchema = {
               type: "object",
               properties: {
                 agent: { type: "string", description: "The role it concerns, e.g. coder or code-reviewer." },
-                event_seq: { type: "integer", description: "The event number in the evidence (#N), when there is one." },
+                task: { type: "string", description: "Another task of the repository the evidence comes from (one in `repositoryHistory`); omit for this task." },
+                event_seq: { type: "integer", description: "The event number in the evidence (#N), when there is one (this task's only)." },
                 note: { type: "string", description: "What happened, e.g. 'stage coding round 2: comment C4 about the same null check as C1'." },
               },
               required: ["note"],

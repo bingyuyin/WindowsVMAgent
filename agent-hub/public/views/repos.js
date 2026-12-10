@@ -1,5 +1,6 @@
-import { del, post } from "../lib/api.js";
-import { confirmDialog, h, relTime, setContent, toast } from "../lib/dom.js";
+import { del, get, patch, post } from "../lib/api.js";
+import { confirmDialog, h, relTime, setContent, spinner, toast } from "../lib/dom.js";
+import { standardsView } from "../lib/standards.js";
 import { notify, state, subscribe } from "../lib/store.js";
 
 export function reposView(root) {
@@ -110,6 +111,53 @@ export function reposView(root) {
     }
   }
 
+  /** Where the repository keeps its coding standards: set them, or let the hub find them. */
+  async function editStandards(repo) {
+    const text = h("textarea", {
+      class: "input mono",
+      rows: "5",
+      spellcheck: "false",
+      "aria-label": "Coding standards locations",
+      placeholder: "docs/coding-standards.md\n.github/skills/review-principles/SKILL.md\ndocs/standards/",
+      value: (repo.standards ?? []).join("\n"),
+    });
+    const found = h("div", { class: "repo-standards-found" }, spinner("Finding the repository's coding standards…"));
+    get(`/api/repos/${encodeURIComponent(repo.id)}/standards`)
+      .then((standards) =>
+        setContent(
+          found,
+          h("p", { class: "muted small" }, "What the hub finds now, with the saved setting, at ", h("span", { class: "mono" }, `${standards.ref} (${standards.sha.slice(0, 10)})`), ":"),
+          standardsView(standards),
+        ),
+      )
+      .catch((error) => setContent(found, h("p", { class: "muted small" }, `Could not look: ${error.message}`)));
+    const ok = await confirmDialog({
+      title: `Coding standards of ${repo.name}`,
+      wide: true,
+      body: h(
+        "div",
+        { class: "stack" },
+        h(
+          "p",
+          { class: "small" },
+          "Where this repository keeps the coding standards its code reviewer applies. Retrospectives send their coding-standards proposals there, and the hub points its coders and reviewers at them. Leave it empty to let the hub find them: the repository's retro routing skill (which takes precedence over this setting), the files the code reviewer's agent profile names, a standards document such as CODING_STANDARDS.md, or its path-specific instruction files - with none, CODING_STANDARDS.md at the root is proposed.",
+        ),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Files or folders, one per line, relative to the repository's root (end a folder with /)"), text),
+        found,
+      ),
+      confirmText: "Save",
+    });
+    if (!ok) return;
+    try {
+      const updated = await patch(`/api/repos/${encodeURIComponent(repo.id)}`, { standards: text.value });
+      state.repos = state.repos.map((candidate) => (candidate.id === updated.id ? updated : candidate));
+      notify("repos");
+      toast(updated.standards?.length ? `Saved the coding standards of ${updated.name}` : `The hub finds the coding standards of ${updated.name}`, "success");
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
   function renderList() {
     if (!state.repos.length) {
       setContent(list, h("div", { class: "empty muted" }, "No repositories registered yet."));
@@ -125,7 +173,11 @@ export function reposView(root) {
         h(
           "table",
           { class: "table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Path"), h("th", {}, "Default branch"), h("th", {}, "Remote"), h("th", { class: "num" }, "Tasks"), h("th", {}))),
+          h(
+            "thead",
+            {},
+            h("tr", {}, h("th", {}, "Name"), h("th", {}, "Path"), h("th", {}, "Default branch"), h("th", {}, "Remote"), h("th", {}, "Coding standards"), h("th", { class: "num" }, "Tasks"), h("th", {})),
+          ),
           h(
             "tbody",
             {},
@@ -137,6 +189,12 @@ export function reposView(root) {
                 h("td", { class: "mono small break" }, repo.path),
                 h("td", { class: "mono small" }, repo.defaultBranch),
                 h("td", { class: "mono small break" }, repo.remoteUrl ?? "—"),
+                h(
+                  "td",
+                  { class: "small" },
+                  repo.standards?.length ? h("div", { class: "mono break" }, repo.standards.join(", ")) : h("div", { class: "muted" }, "Found by the hub"),
+                  h("button", { class: "btn btn-xs", type: "button", onclick: () => editStandards(repo) }, repo.standards?.length ? "Change…" : "Set…"),
+                ),
                 h("td", { class: "num" }, String(taskCounts.get(repo.id) ?? 0)),
                 h("td", { class: "right" }, h("button", { class: "btn btn-sm btn-ghost-danger", onclick: () => remove(repo) }, "Unregister")),
               ),

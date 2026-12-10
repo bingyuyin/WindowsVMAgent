@@ -978,6 +978,48 @@ describe("repository context", () => {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
+
+  test("finds the coding standards the code reviewer's profile names, the instruction files it loads and the checks", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-context-"));
+    try {
+      git(root, "init", "-q", "-b", "main");
+      const files = {
+        ".github/agents/code-reviewer.agent.md": "---\nname: code-reviewer\ndescription: Reviews code\nskills: [review-principles]\n---\nRead `naming-rules` and docs/contracts.yml before commenting.\n",
+        ".github/skills/review-principles/SKILL.md": "---\nname: review-principles\ndescription: Review principles\n---\n# Principles\n",
+        ".github/skills/naming-rules/SKILL.md": "---\nname: naming-rules\ndescription: Naming\n---\n# Naming\n",
+        "docs/contracts.yml": "# Contracts\nitems: []\n",
+        ".github/instructions/review.instructions.md": "---\napplyTo: '**'\nexcludeAgent: coding-agent\n---\nCheck errors.\n",
+        ".github/instructions/style.instructions.md": "---\nexcludeAgent: code-review\n---\nUse tabs.\n",
+        "CODING_STANDARDS.md": "# Standards\n",
+        ".editorconfig": "root = true\n",
+      };
+      for (const [file, content] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), content);
+      }
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "initial");
+      const sha = git(root, "rev-parse", "HEAD");
+      const context = await discoverContext(root, sha);
+      assert.deepEqual(context.guides, ["CODING_STANDARDS.md"]);
+      const standards = context.standards!;
+      assert.deepEqual(
+        [standards.source, standards.via, standards.locations.map((location) => location.path), standards.reviewerInstructions, standards.checks],
+        [
+          "reviewer-profile",
+          [".github/agents/code-reviewer.agent.md"],
+          [".github/skills/review-principles/SKILL.md", ".github/skills/naming-rules/SKILL.md", "docs/contracts.yml"],
+          [".github/instructions/review.instructions.md"],
+          { configs: [".editorconfig"], pipelines: [] },
+        ],
+      );
+      // The hub's setting for the repository comes before what the profile names.
+      const configured = await discoverContext(root, sha, { standards: ["docs/"] });
+      assert.deepEqual([configured.standards?.source, configured.standards?.locations], ["hub-config", [{ path: "docs", kind: "folder", exists: true }]]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
 });
 
 describe("design workflows", () => {

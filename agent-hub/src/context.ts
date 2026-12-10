@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { git, readFileAt } from "./git.ts";
+import { resolveStandards } from "./standards.ts";
 import {
   isCodeReviewRole,
   isReviewerRole,
@@ -12,6 +13,7 @@ import {
   type InstructionScope,
   type RepoContext,
   type StageKind,
+  type StandardsSource,
   type Task,
 } from "./types.ts";
 import { nowIso, truncate } from "./util.ts";
@@ -29,7 +31,7 @@ const GUIDE_PATTERNS = [
   /^(\.github\/|docs\/)?CONTRIBUTING\.md$/i,
   /^(docs\/)?ARCHITECTURE\.md$/i,
   /^(docs\/)?DESIGN\.md$/i,
-  /^(docs\/)?(CODING[-_]?GUIDELINES|STYLE[-_]?GUIDE|STYLEGUIDE|CONVENTIONS|DEVELOPMENT|DEVELOPING|TESTING)\.md$/i,
+  /^(docs\/)?(CODING[-_]?(GUIDELINES|STANDARDS)|STYLE[-_]?GUIDE|STYLEGUIDE|CONVENTIONS|DEVELOPMENT|DEVELOPING|TESTING)\.md$/i,
   /^(\.github\/)?SECURITY\.md$/i,
   /^README\.md$/i,
   // CI pipelines show how the project is built and how its tests run.
@@ -188,8 +190,12 @@ export function loadHubSkills(dir: string): HubSkills {
   return { dir, skills };
 }
 
-/** Scans the repository at a commit for instructions, guides, design docs, skills, agents and build/test commands. */
-export async function discoverContext(repoPath: string, sha: string): Promise<RepoContext> {
+/**
+ * Scans the repository at a commit for instructions, guides, design docs, skills, agents, build/test commands and where
+ * it keeps its coding standards (`standards`: the hub's setting for the repository, which takes precedence over most
+ * of what the scan finds).
+ */
+export async function discoverContext(repoPath: string, sha: string, options: { standards?: readonly string[] } = {}): Promise<RepoContext> {
   const listing = await git(repoPath, ["ls-tree", "-r", "--name-only", "--full-tree", sha], { maxBuffer: 512 * 1024 * 1024 });
   const files = listing.stdout.split(/\r?\n/).filter(Boolean);
   const lower = new Map(files.map((file) => [file.toLowerCase(), file]));
@@ -246,6 +252,16 @@ export async function discoverContext(repoPath: string, sha: string): Promise<Re
   }
 
   const { validation, stack } = await detectToolchain(repoPath, sha, files, find);
+  const scopeOf = new Map(instructionScopes.map((scope) => [scope.path, scope]));
+  const standards = await resolveStandards({
+    files,
+    read: (file) => readFileAt(repoPath, sha, file),
+    skills,
+    agents,
+    agentProfiles,
+    reviewInstructions: instructions.filter((file) => SCOPED_INSTRUCTIONS.test(file) && scopeOf.get(file)?.excludeAgent !== "code-review"),
+    configured: options.standards,
+  });
   return {
     instructions,
     guides,
@@ -260,6 +276,7 @@ export async function discoverContext(repoPath: string, sha: string): Promise<Re
     instructionScopes,
     prompts,
     ...(setupSteps ? { setupSteps } : {}),
+    standards,
     discoveredAt: nowIso(),
   };
 }
@@ -802,6 +819,7 @@ async function readInside(worktree: string, file: string): Promise<string | null
 }
 
 export function describeContext(context: RepoContext): string {
+  const standards = context.standards;
   const parts = [
     context.instructions.length ? `${context.instructions.length} instruction file(s)` : null,
     context.guides.length ? `${context.guides.length} guide(s)` : null,
@@ -809,8 +827,17 @@ export function describeContext(context: RepoContext): string {
     context.skills.length ? `${context.skills.length} repo skill(s)` : null,
     context.agents?.length ? `${context.agents.length} custom agent(s)` : null,
     context.prompts?.length ? `${context.prompts.length} prompt file(s)` : null,
+    standards && standards.locations.some((location) => location.exists) ? `coding standards: ${standards.locations.length} location(s) ${STANDARDS_SOURCE_LABELS[standards.source]}` : null,
     context.validation.length ? `validation: ${context.validation.join(", ")}` : null,
     context.techSkills?.length ? `best practices: ${context.techSkills.join(", ")}` : null,
   ].filter(Boolean);
   return parts.length ? parts.join(" · ") : "no repository guidance found; agents use the hub's best-practice skills";
 }
+
+const STANDARDS_SOURCE_LABELS: Record<StandardsSource, string> = {
+  "routing-skill": "named by the retro routing skill",
+  "hub-config": "set in the hub",
+  "reviewer-profile": "named by the reviewer's profile",
+  instructions: "in instruction files",
+  default: "in a standards document",
+};

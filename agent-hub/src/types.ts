@@ -97,6 +97,11 @@ export interface Repo {
   defaultBranch: string;
   remoteUrl: string | null;
   addedAt: string;
+  /**
+   * Where the repository keeps the coding standards its reviewer applies (repository-relative files or folders), when
+   * set in the hub. It takes precedence over what the hub finds in the repository (see `CodingStandards`).
+   */
+  standards?: string[];
 }
 
 export interface ReviewComment {
@@ -686,6 +691,40 @@ export interface ContextPrompt {
   description: string;
 }
 
+/**
+ * How the hub found where a repository keeps its coding standards (design T-041: no file of a fixed name is required),
+ * taken in this order: the repository's retro routing skill, the hub's setting for the repository, the files the code
+ * reviewer's profile tells it to read, a standards document (CODING_STANDARDS.md and the like), the repository's
+ * path-specific instruction files - and with none, CODING_STANDARDS.md at the root, proposed for creation ("default").
+ */
+export type StandardsSource = "routing-skill" | "hub-config" | "reviewer-profile" | "instructions" | "default";
+
+export interface StandardsLocation {
+  /** Repository-relative file or folder (a skill's SKILL.md for a skill). */
+  path: string;
+  kind: "skill" | "file" | "folder";
+  skill?: string;
+  description?: string;
+  lines?: number;
+  /** False: not in the repository at this commit (the default file, or a configured one): created only if a proposal is approved. */
+  exists: boolean;
+  /** Generated from other data (e.g. mined review comments): a source to check for duplicates, not a file to edit. */
+  generated?: boolean;
+}
+
+/** Where the repository keeps the coding standards its code reviewer applies, and the checks it already has. */
+export interface CodingStandards {
+  source: StandardsSource;
+  /** The files that name the locations: the routing skill, or the reviewer's agent profiles. */
+  via?: string[];
+  locations: StandardsLocation[];
+  /** Path-specific instruction files the code reviewer loads as well (rules there count too). */
+  reviewerInstructions?: string[];
+  /** Deterministic checks: linter, analyzer and formatter configuration, and CI pipelines (`more`: left out of the lists). */
+  checks: { configs: string[]; pipelines: string[]; more?: number };
+  notes?: string[];
+}
+
 /** Guidance the hub found in the repository at the task's base commit. */
 export interface RepoContext {
   instructions: string[];
@@ -708,6 +747,8 @@ export interface RepoContext {
   prompts?: ContextPrompt[];
   /** The workflow that prepares the environment for Copilot agents (.github/workflows/copilot-setup-steps.yml). */
   setupSteps?: string;
+  /** Where the repository keeps its coding standards (absent for tasks whose context was discovered before it was). */
+  standards?: CodingStandards;
   discoveredAt: string;
 }
 
@@ -1002,6 +1043,8 @@ export interface RetroEvidenceRef {
   role?: AgentRole;
   /** Event number in the task's timeline. */
   seq?: number;
+  /** Another task of the repository the evidence comes from (its review comments and change requests are in the bundle). */
+  task?: string;
   note: string;
 }
 
@@ -1070,6 +1113,10 @@ export interface TaskRetro {
   activity?: string;
   /** The retro agent's last sign of life (any event of its session), while it runs. */
   heartbeatAt?: string;
+  /** Where the repository keeps its coding standards, as the hub found them for this retrospective. */
+  standards?: CodingStandards;
+  /** Other tasks of the repository whose review comments the retrospective saw (for what recurs). */
+  history?: string[];
   metrics?: RetroMetrics;
   /** Evidence the hub withheld (it could not make it safe) or could not find. */
   gaps: string[];

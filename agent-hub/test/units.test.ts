@@ -29,7 +29,8 @@ import { curate, defaultReviewBody, normalizeFinal, normalizeFindings, normalize
 import { commentableLines, formatComment, mainReviewBody, pendingChanges, planPublication, reviewMarkdown } from "../src/review/publish.ts";
 import { parseReviewTarget, pullRequestRef, remoteMatches } from "../src/review/target.ts";
 import { runShellCommand } from "../src/shell.ts";
-import { rolesFor, rolesForStages, stageKindsOf, worksDetached, type CodeReview, type ContextAgent, type CuratedComment } from "../src/types.ts";
+import { isStandardsHome, normalizeRepoPath, resolveStandards, type StandardsInput } from "../src/standards.ts";
+import { rolesFor, rolesForStages, stageKindsOf, worksDetached, type CodeReview, type CodingStandards, type ContextAgent, type ContextSkill, type CuratedComment } from "../src/types.ts";
 import { describeTestRun, testRunEnv } from "../src/workflow/engine.ts";
 import { KeyedMutex } from "../src/util.ts";
 import { pullRequestBase } from "../src/workflow/runner.ts";
@@ -716,6 +717,234 @@ describe("repository agent profiles", () => {
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(path.join(path.dirname(root), "outside.md"), { force: true });
     }
+  });
+});
+
+describe("coding standards", () => {
+  const skill = (name: string): ContextSkill => ({ name, description: `The ${name} rules`, path: `.github/skills/${name}/SKILL.md`, source: "repo" });
+  const profile = ".github/agents/code-reviewer.agent.md";
+  const repository = (): Record<string, string> => ({
+    [profile]: [
+      "---",
+      "name: code-reviewer",
+      "skills: [review-principles]",
+      "---",
+      "# Code reviewer",
+      "Read `vmagent-guidelines` and [the contracts](../skills/contract-validation/contracts.yml#registry) first.",
+      "Past findings: .github/mining-output/generated-principles.md (to dedupe).",
+      "Run `node scripts/check.mjs`, then hand off to `.github/agents/resolver.agent.md`.",
+      "Re-reviews follow .github/skills/review-resolution/references/protocol.md.",
+      "C# naming: `docs/C#/rules.md`.",
+      "Casing: `docs/style/naming.md#casing`.",
+    ].join("\n"),
+    ".github/agents/resolver.agent.md": "---\nname: resolver\n---\nFix it.\n",
+    ".github/skills/review-principles/SKILL.md": "---\nname: review-principles\n---\n# Principles\n",
+    ".github/skills/vmagent-guidelines/SKILL.md": "---\nname: vmagent-guidelines\n---\n# Guidelines\n",
+    ".github/skills/contract-validation/SKILL.md": "---\nname: contract-validation\n---\n",
+    ".github/skills/contract-validation/contracts.yml": "# =====\n# Contract registry\n# =====\ncontracts: []\n",
+    ".github/skills/review-resolution/SKILL.md": "---\nname: review-resolution\n---\n",
+    ".github/skills/review-resolution/references/protocol.md": "# Review loop protocol\n",
+    ".github/mining-output/generated-principles.md": "# Mined principles\n\nGenerated: 2026-04-08 from 900 review comments\n",
+    "scripts/check.mjs": "",
+    "docs/style/naming.md": "# Naming\n",
+    "docs/C#/rules.md": "# C# rules\n",
+    ".github/instructions/cs.instructions.md": "---\napplyTo: '**/*.cs'\n---\nx\n",
+    ".editorconfig": "",
+    "src/Directory.Build.props": "",
+    ".pipelines/build.yml": "",
+    ".github/workflows/ci.yml": "",
+    "README.md": "",
+  });
+  const input = (files: Record<string, string>, extra: Partial<StandardsInput> = {}): StandardsInput => ({
+    files: Object.keys(files),
+    read: async (file) => files[file] ?? null,
+    skills: ["review-principles", "vmagent-guidelines", "contract-validation", "review-resolution", "agent-retro"].filter((name) => files[`.github/skills/${name}/SKILL.md`] !== undefined).map(skill),
+    agents: files[profile] ? [{ name: "code-reviewer", description: "", path: profile, skills: ["review-principles"] }] : [],
+    agentProfiles: files[profile] ? { "code-reviewer": [profile] } : {},
+    reviewInstructions: files[".github/instructions/cs.instructions.md"] !== undefined ? [".github/instructions/cs.instructions.md"] : [],
+    ...extra,
+  });
+  const where = (standards: CodingStandards) => standards.locations.map((location) => [location.path, location.kind, location.exists, Boolean(location.generated)]);
+
+  test("are found where the code reviewer's profile says - its skills and the rule files its text names - with nothing required of the repository", async () => {
+    const standards = await resolveStandards(input(repository()));
+    assert.deepEqual([standards.source, standards.via, standards.reviewerInstructions], ["reviewer-profile", [profile], [".github/instructions/cs.instructions.md"]]);
+    // Not the script, the agent it hands off to, or the skill a path merely passes through.
+    assert.deepEqual(where(standards), [
+      [".github/skills/review-principles/SKILL.md", "skill", true, false],
+      [".github/skills/vmagent-guidelines/SKILL.md", "skill", true, false],
+      [".github/skills/contract-validation/contracts.yml", "file", true, false],
+      [".github/mining-output/generated-principles.md", "file", true, true],
+      [".github/skills/review-resolution/references/protocol.md", "file", true, false],
+      ["docs/C#/rules.md", "file", true, false],
+      ["docs/style/naming.md", "file", true, false],
+    ]);
+    assert.deepEqual(
+      standards.locations.slice(1, 3).map((location) => [location.skill ?? null, location.description, location.lines]),
+      [
+        ["vmagent-guidelines", "The vmagent-guidelines rules", 4],
+        [null, "Contract registry", 4],
+      ],
+    );
+    assert.deepEqual(standards.checks, { configs: [".editorconfig", "src/Directory.Build.props"], pipelines: [".pipelines/build.yml", ".github/workflows/ci.yml"] });
+    const home = (file: string) => isStandardsHome(standards, file);
+    assert.deepEqual(
+      [
+        home(".github/skills/contract-validation/contracts.yml"),
+        home(".\\.github\\skills\\vmagent-guidelines\\references\\naming.md"),
+        home(profile),
+        home(".github/instructions/cs.instructions.md"),
+        home("docs/C#/rules.md"),
+        home(".github/skills/contract-validation/contracts.yml#registry"),
+        home("docs/C#/rules.md:12"),
+        home(".github/mining-output/generated-principles.md"),
+        home(".github/skills/contract-validation/other.md"),
+        home("AGENTS.md"),
+        home("docs/C"),
+        home("../.github/skills/vmagent-guidelines/SKILL.md"),
+      ],
+      [true, true, true, true, true, true, true, false, false, false, false, false],
+    );
+    assert.equal(normalizeRepoPath(" .\\docs\\C#\\rules.md/ "), "docs/C#/rules.md", "a path keeps its # (C#, F#)");
+    // A profile that names nothing holds its rules itself.
+    const bare = { ...repository(), [profile]: "---\nname: code-reviewer\n---\nBe strict about naming.\n" };
+    const itself = await resolveStandards(input(bare, { agents: [{ name: "code-reviewer", description: "", path: profile }] }));
+    assert.deepEqual(where(itself), [[profile, "file", true, false]]);
+  });
+
+  test("the repository's retro routing skill comes first, then the hub's setting, then a standards document, then instruction files", async () => {
+    const files = repository();
+    // The hub's setting: files, folders (also ones not created yet), skills; a missing path is still a place for rules.
+    const configured = await resolveStandards(input(files, { configured: ["docs/standards/", "./.github/skills/vmagent-guidelines/SKILL.md", "docs/missing.md", "DOCS/STANDARDS", "docs/style", " "] }));
+    assert.deepEqual([configured.source, configured.via], ["hub-config", undefined]);
+    assert.deepEqual(where(configured), [
+      ["docs/standards", "folder", false, false],
+      [".github/skills/vmagent-guidelines/SKILL.md", "skill", true, false],
+      ["docs/missing.md", "file", false, false],
+      ["docs/style", "folder", true, false],
+    ]);
+    assert.deepEqual([isStandardsHome(configured, "docs/standards/naming.md"), isStandardsHome(configured, "docs/missing.md"), isStandardsHome(configured, profile)], [true, true, false]);
+
+    // A routing skill wins over the setting, when it names where coding standards go.
+    const routing = ".github/skills/agent-retro/SKILL.md";
+    files[routing] = "---\nname: agent-retro\n---\n# Routing\n\n## Coding standards\n\nJudgement rules go in `review-principles`.\n\n## Prompts\n\nPrompt fixes go in `vmagent-guidelines`.\n";
+    const routed = await resolveStandards(input(files, { configured: ["docs/standards/", "DOCS/STANDARDS"] }));
+    assert.deepEqual([routed.source, routed.via, where(routed)], ["routing-skill", [routing], [[".github/skills/review-principles/SKILL.md", "skill", true, false]]]);
+    assert.deepEqual(routed.notes, ["The hub's setting for this repository (docs/standards) is not used: the repository's retro routing skill names its standards."]);
+    files[routing] = "---\nname: agent-retro\n---\n# Routing\n\nPrompt fixes go in `vmagent-guidelines`.\n";
+    const unrouted = await resolveStandards(input(files));
+    assert.deepEqual([unrouted.source, unrouted.notes], ["reviewer-profile", [`The retro routing skill ${routing} names no coding-standards files.`]]);
+    // The section's sub-headings stay in it, and so does a code block (its `#` lines are not headings); the next heading
+    // of the same level ends it.
+    files[routing] = [
+      "---",
+      "name: agent-retro",
+      "---",
+      "# Routing",
+      "",
+      "## Coding standards",
+      "",
+      "### Judgement rules",
+      "",
+      "They go in `review-principles`.",
+      "",
+      "```text",
+      "# conventions:",
+      "docs/style/naming.md",
+      "```",
+      "",
+      "### Contracts",
+      "",
+      "Wire invariants go in `.github/skills/contract-validation/contracts.yml`.",
+      "",
+      "## Prompts",
+      "",
+      "Prompt fixes go in `vmagent-guidelines`.",
+    ].join("\n");
+    const nested = await resolveStandards(input(files));
+    assert.deepEqual(
+      [nested.source, where(nested)],
+      [
+        "routing-skill",
+        [
+          [".github/skills/review-principles/SKILL.md", "skill", true, false],
+          ["docs/style/naming.md", "file", true, false],
+          [".github/skills/contract-validation/contracts.yml", "file", true, false],
+        ],
+      ],
+    );
+
+    // No reviewer profile: a standards document, then the instruction files the reviewer loads, then the default.
+    delete files[routing];
+    delete files[profile];
+    const instructions = await resolveStandards(input(files));
+    assert.deepEqual([instructions.source, where(instructions), instructions.reviewerInstructions], ["instructions", [[".github/instructions/cs.instructions.md", "file", true, false]], undefined]);
+    files["docs/CODING_GUIDELINES.md"] = "# Guidelines\n";
+    const document = await resolveStandards(input(files));
+    assert.deepEqual(
+      [document.source, where(document), document.reviewerInstructions],
+      ["default", [["docs/CODING_GUIDELINES.md", "file", true, false]], [".github/instructions/cs.instructions.md"]],
+      "an existing standards document comes first, and the instruction files count as well",
+    );
+    assert.equal(isStandardsHome(document, ".github/instructions/cs.instructions.md"), true);
+    files["CODING_STANDARDS.md"] = "# Standards\n";
+    assert.deepEqual(where(await resolveStandards(input(files))), [["CODING_STANDARDS.md", "file", true, false]]);
+    delete files["CODING_STANDARDS.md"];
+    delete files["docs/CODING_GUIDELINES.md"];
+    delete files[".github/instructions/cs.instructions.md"];
+    const none = await resolveStandards(input(files));
+    assert.deepEqual([none.source, where(none), isStandardsHome(none, "CODING_STANDARDS.md")], ["default", [["CODING_STANDARDS.md", "file", false, false]], true]);
+  });
+
+  test("a file counts as generated only when a banner says so, not when its rules mention generated code", async () => {
+    const files: Record<string, string> = {
+      "docs/rules.md": "# Coding standards\n\nWhat we review.\n\n- DO NOT EDIT the files under gen/ by hand.\n\n## Generated code\n\n- Auto-generated clients are not reviewed.\n",
+      "docs/bold.md": "# Rules\n\n**Auto-generated clients** are never reviewed.\n",
+      "docs/fenced.md": "# Rules\n\n```html\n<!-- Auto-generated by x -->\n```\n",
+      "docs/registry.yml": "# Contract registry\n# Maintained by developers: ids are generated by the build.\nitems: []\n",
+      "docs/plain.md": "# Mined principles\n\nGenerated: 2026-04-08 21:03\n",
+      "docs/comment.md": "<!-- This file is auto-generated by mine.mjs. -->\n# Principles\n",
+      "docs/block.md": "<!--\n  Auto-generated from review comments: run scripts/mine.mjs.\n-->\n# Principles\n",
+      "docs/quote.md": "# Principles\n\n> Generated by mine.mjs on 2026-04-08\n",
+      "docs/italic.md": "# Principles\n\n_Auto-generated - regenerate it, do not edit it._\n",
+      "docs/go.yml": "# Code generated by tool. DO NOT EDIT.\nrules: []\n",
+    };
+    const standards = await resolveStandards(input(files, { configured: Object.keys(files) }));
+    assert.deepEqual(
+      standards.locations.map((location) => [location.path, Boolean(location.generated)]),
+      Object.keys(files).map((file, index) => [file, index >= 4]),
+    );
+    assert.equal(isStandardsHome(standards, "docs/rules.md"), true);
+  });
+
+  test("coders and reviewers are told where the standards are when nothing else tells them", () => {
+    const base = { instructions: [], guides: [], designDocs: [], skills: [], skillRoots: [], validation: [], stack: [], discoveredAt: "" };
+    const standards: CodingStandards = {
+      source: "hub-config",
+      locations: [
+        { path: "docs/standards", kind: "folder", exists: true },
+        { path: ".github/skills/style/SKILL.md", kind: "skill", skill: "style", exists: true },
+        { path: "docs/missing.md", kind: "file", exists: false },
+        { path: "mined.md", kind: "file", exists: true, generated: true },
+        // Kept from coders, and already in the reviewers' system instructions.
+        { path: ".github/instructions/review.instructions.md", kind: "file", exists: true },
+      ],
+      checks: { configs: [], pipelines: [] },
+    };
+    const context = { ...base, standards, instructionScopes: [{ path: ".github/instructions/review.instructions.md", excludeAgent: "coding-agent" as const }] };
+    assert.match(
+      contextBlock(context, "coder"),
+      /\n- Coding standards \(where this repository keeps its coding rules; read the ones that apply to your change and follow them\): `docs\/standards` \(folder\), the `style` skill$/,
+    );
+    assert.match(
+      contextBlock(context, "lead-reviewer"),
+      /\n- Coding standards \(where this repository keeps the rules code review applies; read the ones that apply to the change and review against them\): `docs\/standards` \(folder\), the `style` skill$/,
+    );
+    assert.doesNotMatch(contextBlock(context, "designer"), /Coding standards/);
+    // The reviewer's profile names its standards itself (and how much of them to load).
+    assert.doesNotMatch(contextBlock({ ...base, standards: { ...standards, source: "reviewer-profile" } }, "code-reviewer"), /Coding standards/);
+    const none: CodingStandards = { source: "default", locations: [{ path: "CODING_STANDARDS.md", kind: "file", exists: false }], checks: { configs: [], pipelines: [] } };
+    assert.match(contextBlock({ ...base, standards: none }, "coder"), /No repository-specific guidance was found/);
   });
 });
 

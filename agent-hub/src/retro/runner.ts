@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import type { AgentDriver, AgentHandle, AgentObserver } from "../agents/driver.ts";
-import { readFrontmatter, ROLE_SKILLS, skillRootsIn, type HubSkills } from "../context.ts";
+import { discoverContext, readFrontmatter, ROLE_SKILLS, skillRootsIn, type HubSkills } from "../context.ts";
 import { exportTree } from "../git.ts";
 import type { Store } from "../store.ts";
 import {
@@ -29,6 +29,18 @@ const STOP_GRACE_MS = 30_000;
 /** How often the retro agent's last sign of life is published while it streams (as for task agents). */
 const HEARTBEAT_PUBLISH_MS = 30_000;
 const TARGET_NAMES: Record<RetroTarget, string> = { repo: "repository", ci: "CI", hub: "Agent Hub" };
+/** The repository's other tasks the evidence picks its history from (it keeps those with review comments). */
+const HISTORY_CANDIDATES = 40;
+const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+/** The repository's other finished tasks, most recently finished first. */
+function historyOf(tasks: readonly Task[], task: Task, isActive: (id: string) => boolean): Task[] {
+  const when = (other: Task) => String(other.finishedAt ?? other.updatedAt ?? "");
+  return tasks
+    .filter((other) => other && other.id !== task.id && other.repoId === task.repoId && FINISHED.has(other.status) && !isActive(other.id))
+    .sort((a, b) => when(b).localeCompare(when(a)))
+    .slice(0, HISTORY_CANDIDATES);
+}
 
 export interface RetroDeps {
   store: Store;
@@ -187,7 +199,7 @@ export class RetroRunner {
   todoFor(task: Task, candidateId: string): { title: string; description: string; repoId?: string } {
     const candidate = this.candidate(task, candidateId);
     if (candidate.todoId && this.deps.store.getTodo(candidate.todoId)) throw new HttpError(409, `${candidate.id} is already on the to-do list as ${candidate.todoId}`);
-    return retroTodo(task, candidate);
+    return retroTodo(task, candidate, task.retro?.standards);
   }
 
   /** Making a to-do of a proposal accepts it. */
@@ -231,9 +243,32 @@ export class RetroRunner {
     try {
       const skill = readFrontmatter((await fsp.readFile(this.deps.skillFile ?? RETRO_SKILL_FILE, "utf8")).replace(/\r\n/g, "\n")).body;
       const events = await store.readEvents(task.id, { limit: Number.MAX_SAFE_INTEGER });
-      const evidence = collectEvidence(task, events);
+      // The repository's setup and coding standards, found again in the commit's files (with the hub's current setting
+      // for the repository) rather than taken from the task's record.
+      this.activity(task, retro, "Finding the repository's agent setup and coding standards");
+      let context = task.context;
+      let fresh = false;
+      try {
+        context = await discoverContext(repo.path, retro.sha, { standards: repo.standards });
+        fresh = true;
+      } catch (error) {
+        console.warn(`[retro] Could not read the setup of ${repo.name} at ${retro.sha.slice(0, 10)}: ${errorMessage(error)}`);
+      }
+      check();
+      if (context?.standards) retro.standards = context.standards;
+      const evidence = collectEvidence(task, events, {
+        standards: context?.standards,
+        instructionScopes: context?.instructionScopes,
+        history: historyOf(store.tasks, task, this.deps.isTaskActive),
+      });
       retro.metrics = evidence.metrics;
       retro.gaps = evidence.gaps;
+      if (evidence.history.length) retro.history = evidence.history;
+      if (!fresh) {
+        retro.gaps.push(
+          `The hub could not read the repository's files at ${retro.sha.slice(0, 10)}: the setup shown is the one recorded with the task${context?.standards ? "" : ", and where the repository keeps its coding standards is unknown"}.`,
+        );
+      }
       this.activity(task, retro, "Copying the repository's files");
       check();
       // A plain copy of the commit's files (no git): nothing there leads to the repository's other branches, where a
@@ -248,6 +283,7 @@ export class RetroRunner {
         sha: retro.sha,
         ...(hubSkills?.dir ? { hubSkillsDir: hubSkills.dir } : {}),
         hubReadRoots,
+        ...(context?.standards ? { standards: context.standards } : {}),
       };
       const allowed = ROLE_SKILLS.retro;
       handle = await driver.start({
@@ -266,7 +302,7 @@ export class RetroRunner {
         submit: {
           kind: "retro",
           onSubmit: (input) => {
-            const value = normalizeRetro(input, task);
+            const value = normalizeRetro(input, task, { history: evidence.history, standards: context?.standards });
             result.value = value;
             this.deps.comm(task, { from: "retro", to: "manager", kind: "submit", text: `Submitted ${proposals(value.candidates)}: ${truncate(firstLine(value.summary), 160)}` });
           },
@@ -287,7 +323,7 @@ export class RetroRunner {
       check();
       this.activity(task, retro, "Reading the evidence");
       this.deps.comm(task, { from: "manager", to: "retro", kind: "assign", text: "Look back on the run and propose changes to the agents' environment: the repository's agent setup, its CI and Agent Hub" });
-      await handle.send(retroPrompt(task, evidence, setupEvidence(task.context), env));
+      await handle.send(retroPrompt(task, evidence, setupEvidence(context), env));
       if (!result.value) {
         check();
         this.deps.comm(task, { from: "manager", to: "retro", kind: "nudge", text: "Your turn ended without submit_retro - submit your findings" });

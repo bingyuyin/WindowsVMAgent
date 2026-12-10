@@ -1309,7 +1309,7 @@ export class TaskRunner {
       const workspace = await this.prepareWorkspace(task, repo);
       if (entry.controller.signal.aborted) throw new CancelledError();
       // A code review reads the guidance of the reviewed change, as its reviewers' worktrees do.
-      task.context = await discoverContext(repo.path, task.review?.target.headSha ?? task.baseSha!);
+      task.context = await discoverContext(repo.path, task.review?.target.headSha ?? task.baseSha!, { standards: repo.standards });
       this.emit(task, { type: "info", text: `Repository context: ${describeContext(task.context)}`, data: { context: true } });
       this.publish(task);
       const testRunsKey = `${repo.path}#tests`;
@@ -1416,7 +1416,7 @@ export class TaskRunner {
    */
   private async adoptPlannedReview(task: Task, repo: Repo, resolved: ResolvedReviewTarget): Promise<GitTaskWorkspace> {
     const { target, baseSha } = resolved;
-    const context = await discoverContext(repo.path, target.headSha);
+    const context = await discoverContext(repo.path, target.headSha, { standards: repo.standards });
     await this.repoLocks.run(repo.path, async () => {
       const ref = `refs/heads/${task.branch}`;
       const current = await resolveCommit(repo.path, ref).catch(() => null);

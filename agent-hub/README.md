@@ -732,11 +732,32 @@ commit (for a code review, at the change's head, as Copilot code review does):
   matches it.
 - **Copilot setup steps** (`.github/workflows/copilot-setup-steps.yml`) are pointed out to the planner
   and the agents that build and test.
+- **Coding standards** - where the repository keeps the rules its code reviewer applies. No file of a
+  fixed name is required (design T-041): the hub takes the first of these that names any.
+  1. The repository's retro routing skill (`agent-retro`), its part about coding standards.
+  2. The setting on the **Repositories** page (**Coding standards → Set…**): repository-relative files or
+     folders, one per line (end a folder with `/`). Its dialog shows what the hub finds.
+  3. The files the code reviewer's agent profile tells it to read - its `skills` and the skills and
+     files its text names - or the profile itself when it names none.
+  4. A standards document (`CODING_STANDARDS.md`, `CODING_GUIDELINES.md`, `STYLEGUIDE.md`,
+     `CONVENTIONS.md` at the root or in `docs/`).
+  5. The path-specific instruction files the code reviewer loads (with the other sources, they count
+     as well). With none of these, `CODING_STANDARDS.md` at the root is the default, created only if
+     you approve a retrospective's proposal for it.
+
+  A file that says it was generated (principles mined from review comments, say) is a reference, not a
+  place for new rules. When the standards come from 1, 2 or 4, the coder, comment resolver, test fixer
+  and the code, lead and peer reviewers are told where they are (leaving out instruction files the
+  repository keeps from them); a reviewer profile that names its standards already says so itself (and
+  how much of them to load), and instruction files load by themselves. The hub also lists the repository's
+  checks - linter, analyzer and formatter configuration (`.editorconfig`, `Directory.Build.props`,
+  ESLint, Ruff, Clippy, …) and CI pipelines (`.github/workflows`, `.pipelines`, `.azuredevops`, …).
 
 The **Context** tab of a task shows:
 - every custom agent, with the roles that use it or why none does;
 - the scope of each instruction file;
-- the prompt files and the setup steps.
+- the prompt files and the setup steps;
+- where the coding standards are, and the checks.
 
 Each agent card shows the profile its agent follows.
 
@@ -806,9 +827,26 @@ routing map or other setup of its own: whatever the repository should change com
    standards, always-loaded text, tool economy, rules without effect, information access) and submits
    proposals, each with its target (the repository's agent setup, its CI, or Agent Hub), fix type
    (prefer a check to a rule), the file to change, the change, its evidence (event numbers, rounds,
-   comment IDs) and expected effect. Evidence must cite events of the task; deleting a rule needs proof
-   that it had no effect.
-4. **You triage.** The tab shows the summary, the run in numbers, what the hub withheld, and the
+   comment IDs) and expected effect. Evidence must cite events of the task (or other tasks of the
+   repository it was shown); deleting a rule needs proof that it had no effect.
+4. **Coding standards.** For these the hub adds what the review comments say across tasks:
+   - the code review's final comments with what you did to them (kept, dropped, edited, added) and
+     why the lead reviewer dropped others;
+   - the review comments and change requests of up to 8 other finished tasks of the repository, and
+     the files commented on in several tasks;
+   - where the repository keeps its coding standards (see
+     [Repository agents and instructions](#repository-agents-and-instructions), found again at the
+     task's commit with the current Repositories setting), and which of them reached each agent that
+     wrote or reviewed the code (it loaded them, or got them as instruction files);
+   - the checks the repository already has.
+
+   The agent then looks for findings that recur, that the author declined or that you added, dropped or
+   edited, and proposes a new or clearer rule, the pointer that makes the reviewer load an existing one,
+   a check for a mechanical rule, or deleting a rule that misfires. A rule (category *coding standards*,
+   fix type *rule*) must go where the code reviewer loads its standards: the hub refuses one aimed
+   anywhere else and tells the agent where they are. The tab shows where the standards were found and
+   links the other tasks it read.
+5. **You triage.** The tab shows the summary, the run in numbers, what the hub withheld, and the
    proposals grouped by target, most severe first. **Accept**, **Defer** or **Reject** each; **Add to
    to-do list** makes a to-do of it (for the task's repository, or for none when it improves Agent Hub)
    and accepts it. **Copy as Markdown** exports it, and chats about the task can discuss it. **Run
@@ -912,7 +950,7 @@ a temp file, then renamed), so a crash never leaves a half-written file.
 data/
   hub.json                   storage format version, task and to-do counters
   settings.json              settings
-  repos.json                 registered repositories
+  repos.json                 registered repositories (and where each keeps its coding standards, when set)
   todos.json                 the to-do list (open to-dos, and sent ones with their task)
   manager-log.jsonl          manager <-> sub-agent messages (Agents view; rotated at 8 MB)
   manager-log.1.jsonl        the log's previous part after rotation
@@ -984,6 +1022,7 @@ test output. Use a private repository.
 | `GET /api/models` | Models available to the signed-in account |
 | `GET/PUT /api/settings` · `GET /api/storage` | Settings and where data is stored |
 | `GET/POST /api/repos` · `DELETE /api/repos/:id` · `GET /api/repos/:id/branches` | Repository registry |
+| `PATCH /api/repos/:id` · `GET /api/repos/:id/standards` | Set where a repository keeps its coding standards (`standards`: paths, or a text with one per line; empty to let the hub find them) / where the hub finds them now |
 | `GET/POST /api/todos` · `PATCH/DELETE /api/todos/:id` | To-do list (`description`, optional `title`, `repoId`, `baseRef`; `null` or `""` clears an optional field; sent to-dos can't be changed: `409`) |
 | `POST /api/todos/:id/send` · `POST /api/todos/:id/reopen` | Send a to-do to the manager (creates an Auto task; returns `{ todo, task }`) / put a sent to-do back on the list once its task is not queued or running |
 | `GET /api/sync` · `GET /api/sync/branches?repoId=` | Data sync: the branch prefix (`task_data/`) and this machine's name / the data branches on the repository's remote |
@@ -1042,6 +1081,7 @@ src/
   chat.ts                 live chats: sessions (resumed after restarts), streaming, approvals, task context
   taskContext.ts          a task as a chat's context: its overview and the material the agent reads
   context.ts              repository context discovery, hub skills and the repository skills a task requires
+  standards.ts            where a repository keeps its coding standards (design T-041's standards locations) and its checks
   docs.ts                 HTML document templates, validation and viewer preparation
   git.ts                  task/agent workspaces: branches, worktrees, fast-forward, diffs
   shell.ts                runs unit test commands in the agents' shell (timeouts, stops silent runs and leftover processes)

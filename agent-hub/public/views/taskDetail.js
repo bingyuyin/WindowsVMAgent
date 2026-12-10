@@ -30,10 +30,17 @@ import {
   worksDetached,
 } from "../lib/dom.js";
 import { renderDiff, renderMarkdown } from "../lib/markdown.js";
+import { standardsSourceLabel, standardsView } from "../lib/standards.js";
 import { state, subscribe } from "../lib/store.js";
 import { loadModels, modelOptions } from "./models.js";
 
 const ACTIVE = ["queued", "running", "needs-input"];
+
+/** Another task, as a link when the hub still has it (its title on hover). */
+const taskLink = (id) => {
+  const other = state.tasks.get(id);
+  return other ? h("a", { class: "mono", href: `#/tasks/${encodeURIComponent(id)}`, title: other.title }, id) : h("span", { class: "mono" }, id);
+};
 const REVIEWER_ROLE = { design: "design-reviewer", document: "doc-reviewer", coding: "code-reviewer", testing: "executor" };
 const AUTHOR_ROLE = { design: "designer", document: "writer", coding: "coder", testing: "fixer" };
 const TEST_STATUS = { passed: ["Passed", "success"], failed: ["Failed", "danger"], blocked: ["Blocked", "warning"] };
@@ -2004,6 +2011,17 @@ export function taskDetailView(root, { params }) {
               )
             : h("p", { class: "muted small" }, "None found."),
         ),
+        h(
+          "div",
+          { class: "context-section" },
+          h("h3", {}, "Coding standards"),
+          h(
+            "p",
+            { class: "muted small" },
+            "Where the code reviewer's coding standards live, as the hub found them: the repository's retro routing skill, the setting on the Repositories page, the files the reviewer's agent profile names, a standards document such as CODING_STANDARDS.md, or its instruction files - the first that names any (with none, CODING_STANDARDS.md is proposed). Coders and reviewers are pointed at them when nothing else does, and retrospectives send coding-standards proposals there.",
+          ),
+          context.standards ? standardsView(context.standards) : h("p", { class: "muted small" }, "Discovered when the task runs again."),
+        ),
         context.prompts?.length
           ? h(
               "div",
@@ -3736,6 +3754,23 @@ export function taskDetailView(root, { params }) {
             h("ul", { class: "small" }, retro.gaps.map((gap) => h("li", {}, gap))),
           )
         : null,
+      retro.standards
+        ? h(
+            "details",
+            { class: "sub-block retro-standards" },
+            h("summary", { class: "label" }, `Coding standards: ${standardsSourceLabel(retro.standards)}`),
+            h("p", { class: "muted small" }, "Where the code reviewer loads its coding standards from. A coding-standards rule the agent proposes goes in one of these, or it is refused."),
+            standardsView(retro.standards),
+          )
+        : null,
+      Array.isArray(retro.history) && retro.history.length
+        ? h(
+            "p",
+            { class: "muted small retro-history" },
+            `Also read the review comments of ${retro.history.length} other task${retro.history.length === 1 ? "" : "s"} of ${task.repoName}, for what recurs: `,
+            retro.history.map((id, index) => [index ? ", " : "", taskLink(id)]),
+          )
+        : null,
       retro.status === "done"
         ? h(
             "p",
@@ -3770,6 +3805,11 @@ export function taskDetailView(root, { params }) {
         "The hub first takes the run's numbers and short excerpts from the task's record and timeline, and removes secrets, identifiers and personal data. The agent sees only that - never the raw logs or session files.",
       ),
       h("li", {}, "It reads a copy of the repository's files at the commit the task started from, and the hub's skills and prompts - it runs no commands, has no web access and reads nothing else on this machine."),
+      h(
+        "li",
+        {},
+        "It looks for coding-standards improvements: review comments that repeat - in this run or in the repository's other tasks - and those you dropped, edited or added. It proposes rules where the code reviewer loads its standards (found by the hub, or set on the Repositories page), or checks for mechanical ones.",
+      ),
       h("li", {}, "The repository needs nothing for it: no retro skill or setup of its own. Changes it should make come back as proposals for you to decide on."),
     );
   }
@@ -3839,7 +3879,16 @@ export function taskDetailView(root, { params }) {
         h(
           "ul",
           { class: "small retro-evidence" },
-          candidate.evidence.map((ref) => h("li", {}, ref.role ? roleTag(ref.role) : null, ref.seq ? h("span", { class: "mono muted" }, ` event #${ref.seq}`) : null, ` ${ref.note}`)),
+          candidate.evidence.map((ref) =>
+            h(
+              "li",
+              {},
+              ref.role ? roleTag(ref.role) : null,
+              ref.task ? [" ", taskLink(ref.task)] : null,
+              ref.seq ? h("span", { class: "mono muted" }, ` event #${ref.seq}`) : null,
+              ` ${ref.note}`,
+            ),
+          ),
         ),
       ),
       h(

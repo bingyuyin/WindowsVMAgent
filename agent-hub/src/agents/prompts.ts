@@ -415,6 +415,28 @@ export function briefingBlock(task: Task): string {
 
 /** Roles that build, run or test the code (and the planner, which tells them how). */
 const SETUP_ROLES: ReadonlySet<AgentRole> = new Set(["planner", "coder", "resolver", "executor", "fixer"]);
+/** Roles that write or review code: they follow, or review against, the repository's coding standards. */
+const CODE_ROLES: ReadonlySet<AgentRole> = new Set(["coder", "resolver", "fixer", "code-reviewer", "lead-reviewer", "peer-reviewer"]);
+
+/**
+ * Where the repository keeps its coding standards, for the roles that write or review code - when nothing else tells
+ * them: a reviewer profile that names its standards already does (and says how much of them to load), and instruction
+ * files are listed above. `excluded`: instruction files the role does not get, or gets in its system instructions.
+ */
+function standardsLine(context: RepoContext, role: AgentRole, excluded: (file: string) => boolean): string {
+  const standards = context.standards;
+  if (!standards || !CODE_ROLES.has(role) || !["routing-skill", "hub-config", "default"].includes(standards.source)) return "";
+  const homes = standards.locations.filter((location) => location.exists && !location.generated && !excluded(location.path));
+  if (!homes.length) return "";
+  const names =
+    homes
+      .slice(0, 8)
+      .map((location) => (location.skill ? `the \`${location.skill}\` skill` : `\`${location.path}\`${location.kind === "folder" ? " (folder)" : ""}`))
+      .join(", ") + (homes.length > 8 ? `, … (${homes.length - 8} more)` : "");
+  return isReviewerRole(role)
+    ? `- Coding standards (where this repository keeps the rules code review applies; read the ones that apply to the change and review against them): ${names}`
+    : `- Coding standards (where this repository keeps its coding rules; read the ones that apply to your change and follow them): ${names}`;
+}
 
 /** Summarizes the repository guidance the hub discovered, so agents read it before working. */
 export function contextBlock(context: RepoContext | undefined, role: AgentRole): string {
@@ -481,6 +503,8 @@ export function contextBlock(context: RepoContext | undefined, role: AgentRole):
   if (context.setupSteps && SETUP_ROLES.has(role)) {
     lines.push(`- Environment setup for Copilot agents: \`${context.setupSteps}\` lists the tools and dependencies the project needs; read it and prepare what your work needs before you build or test.`);
   }
+  const standards = standardsLine(context, role, excluded);
+  if (standards) lines.push(standards);
   if (context.stack.length) lines.push(`- Stack: ${context.stack.join(", ")}`);
   if (context.validation.length && role !== "designer" && role !== "design-reviewer") {
     lines.push(`- Validation commands detected: ${context.validation.map((command) => `\`${command}\``).join(", ")}`);

@@ -124,7 +124,9 @@ export function createApiRouter(deps: ApiDeps): Router {
     repos.remove(params.id!);
     return { ok: true };
   });
+  router.patch("/api/repos/:id", ({ params, body }) => repos.update(params.id!, body));
   router.get("/api/repos/:id/branches", ({ params }) => repos.branches(params.id!));
+  router.get("/api/repos/:id/standards", ({ params }) => repos.standards(params.id!));
 
   // ---- To-do list: noted work, sent to the manager agent when the user says so ------------
   router.get("/api/todos", () => todos.list());

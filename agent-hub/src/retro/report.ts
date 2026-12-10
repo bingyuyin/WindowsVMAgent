@@ -1,4 +1,5 @@
 import type { RetroSubmissionInput } from "../agents/driver.ts";
+import { describeStandardsSource, isStandardsHome } from "../standards.ts";
 import {
   RETRO_CATEGORIES,
   RETRO_FIX_TYPES,
@@ -6,6 +7,7 @@ import {
   RETRO_TARGETS,
   ROLE_LABELS,
   type AgentRole,
+  type CodingStandards,
   type RetroCandidate,
   type RetroCategory,
   type RetroEvidenceRef,
@@ -102,18 +104,31 @@ function text(value: unknown, field: string, max: number, required = true): stri
   return truncate(result, max);
 }
 
+export interface RetroCheckOptions {
+  /** The other tasks of the repository whose review comments the evidence showed: evidence may cite them. */
+  history?: readonly string[];
+  /** Where the repository keeps its coding standards: a rule for a coding standard must go there. */
+  standards?: CodingStandards;
+}
+
 /**
  * Validates the retro agent's `submit_retro`: every candidate needs its target, category, fix type, file, title,
- * proposal, evidence (event numbers of this task) and expected effect. Errors go back to the agent to fix. The
- * candidates come back ranked by severity (the agent's order within a severity) and numbered R1, R2, ...
+ * proposal, evidence (event numbers of this task, or other tasks of the evidence's history) and expected effect, and a
+ * coding-standards rule must go where the code reviewer loads it. Errors go back to the agent to fix. The candidates
+ * come back ranked by severity (the agent's order within a severity) and numbered R1, R2, ...
  */
-export function normalizeRetro(input: unknown, task: Pick<Task, "lastSeq">): { summary: string; candidates: RetroCandidate[] } {
+export function normalizeRetro(
+  input: unknown,
+  task: Pick<Task, "lastSeq"> & { id?: string },
+  options: RetroCheckOptions = {},
+): { summary: string; candidates: RetroCandidate[] } {
   const raw = (input ?? {}) as Partial<Record<keyof RetroSubmissionInput, unknown>>;
   const summary = text(raw.summary, "`summary`", 4000);
   if (!Array.isArray(raw.candidates)) throw new Error("`candidates` must be an array (empty when nothing is worth changing).");
   if (raw.candidates.length > MAX_RETRO_CANDIDATES) {
     throw new Error(`Submit at most ${MAX_RETRO_CANDIDATES} candidates: keep the ones with the strongest evidence and the largest effect.`);
   }
+  const history = new Map((options.history ?? []).map((id) => [id.toLowerCase(), id]));
   const candidates = raw.candidates.map((item, index): Omit<RetroCandidate, "id"> => {
     const field = `candidates[${index}]`;
     const candidate = (item ?? {}) as Record<string, unknown>;
@@ -123,26 +138,46 @@ export function normalizeRetro(input: unknown, task: Pick<Task, "lastSeq">): { s
     const evidence = candidate.evidence.slice(0, MAX_EVIDENCE).map((entry, at): RetroEvidenceRef => {
       const ref = (entry ?? {}) as Record<string, unknown>;
       const note = text(ref.note, `${field}.evidence[${at}].note`, 500);
+      const taskValue = typeof ref.task === "string" ? ref.task.trim() : "";
+      let other: string | undefined;
+      if (taskValue && taskValue.toLowerCase() !== task.id?.toLowerCase()) {
+        other = history.get(taskValue.toLowerCase());
+        if (!other) {
+          throw new Error(
+            `${field}.evidence[${at}].task: ${truncate(taskValue, 40)} is not a task of the evidence${history.size ? ` (other tasks: ${[...history.values()].join(", ")})` : " (it shows no other tasks)"}. Cite one of those, or omit it for this task.`,
+          );
+        }
+      }
       const seqValue = ref.event_seq ?? ref.seq;
       let seq: number | undefined;
       if (seqValue !== undefined && seqValue !== null && seqValue !== "") {
+        if (other) throw new Error(`${field}.evidence[${at}].event_seq: the evidence has no events of ${other}; cite its comment IDs in the note instead.`);
         seq = Number(String(seqValue).replace(/^#/, ""));
         if (!Number.isInteger(seq) || seq < 1 || seq > task.lastSeq) {
           throw new Error(`${field}.evidence[${at}].event_seq: ${String(seqValue)} is not an event of this task (its events are #1 to #${task.lastSeq}). Cite an event number from the evidence, or omit it.`);
         }
       }
       const role = ROLES.get(key(ref.agent ?? ref.role));
-      return { ...(role ? { role } : {}), ...(seq !== undefined ? { seq } : {}), note };
+      return { ...(role ? { role } : {}), ...(other ? { task: other } : {}), ...(seq !== undefined ? { seq } : {}), note };
     });
     const netLines = candidate.net_lines === undefined || candidate.net_lines === null || candidate.net_lines === "" ? undefined : Number(candidate.net_lines);
     if (netLines !== undefined && !Number.isInteger(netLines)) throw new Error(`${field}.net_lines must be a whole number (negative when the text shrinks).`);
     const dedupe = text(candidate.dedupe, `${field}.dedupe`, 300, false);
+    const category = choice(candidate.category, CATEGORIES, RETRO_CATEGORIES, `${field}.category`);
+    const target = choice(candidate.target, TARGETS, RETRO_TARGETS, `${field}.target`);
+    const fixType = choice(candidate.fix_type ?? candidate.fixType, FIX_TYPES, RETRO_FIX_TYPES, `${field}.fix_type`);
+    const artifact = text(candidate.artifact, `${field}.artifact`, 300);
+    const standards = options.standards;
+    // A coding standard the code reviewer does not load has no effect (design T-041).
+    if (standards && category === "standards" && target === "repo" && fixType === "rule" && !isStandardsHome(standards, artifact)) {
+      throw new Error(`${field}.artifact: ${truncate(artifact, 120)} is not where the code reviewer loads its coding standards, so a rule there would have no effect. ${homesHint(standards)}`);
+    }
     return {
       severity: choice(candidate.severity, SEVERITIES, RETRO_SEVERITIES, `${field}.severity`),
-      category: choice(candidate.category, CATEGORIES, RETRO_CATEGORIES, `${field}.category`),
-      target: choice(candidate.target, TARGETS, RETRO_TARGETS, `${field}.target`),
-      fixType: choice(candidate.fix_type ?? candidate.fixType, FIX_TYPES, RETRO_FIX_TYPES, `${field}.fix_type`),
-      artifact: text(candidate.artifact, `${field}.artifact`, 300),
+      category,
+      target,
+      fixType,
+      artifact,
       title: text(candidate.title, `${field}.title`, 160),
       proposal: text(candidate.proposal, `${field}.proposal`, 4000),
       evidence,
@@ -165,7 +200,24 @@ const SECTIONS: ReadonlyArray<readonly [RetroTarget, string]> = [
   ["hub", "Agent Hub"],
 ];
 
-const evidenceLine = (ref: RetroEvidenceRef) => `${ref.role ? ROLE_LABELS[ref.role] : "Task"}${ref.seq ? ` (event #${ref.seq})` : ""}: ${ref.note}`;
+const evidenceLine = (ref: RetroEvidenceRef) => {
+  const where = [ref.task ? `task ${ref.task}` : "", ref.seq ? `event #${ref.seq}` : ""].filter(Boolean).join(", ");
+  return `${ref.role ? ROLE_LABELS[ref.role] : "Task"}${where ? ` (${where})` : ""}: ${ref.note}`;
+};
+
+/** Where a coding-standards rule may go, for the retro agent to fix a proposal aimed elsewhere. */
+function homesHint(standards: CodingStandards): string {
+  const homes = standards.locations.filter((location) => !location.generated).map((location) => `${location.path}${location.kind === "folder" ? "/" : ""}`);
+  if (standards.source === "reviewer-profile") homes.push(...(standards.via ?? []));
+  homes.push(...(standards.reviewerInstructions ?? []));
+  const list = [...new Set(homes)];
+  return [
+    list.length ? `Put the rule in one of: ${list.slice(0, 12).join(", ")}${list.length > 12 ? ", …" : ""} (or a file in one of their folders or skills).` : "",
+    "A mechanical rule is a check (fix_type check); a new file the reviewer should load is a pointer proposal (fix_type pointer) that names the pointer which makes it load the file.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
 
 /** The retrospective as Markdown: for the clipboard, and for chats about the task. */
 export function retroMarkdown(task: Pick<Task, "id" | "title" | "repoName">, retro: TaskRetro): string {
@@ -217,7 +269,11 @@ export function retroMarkdown(task: Pick<Task, "id" | "title" | "repoName">, ret
 }
 
 /** A to-do for a proposal: for the task's repository (CI included), or with no repository for Agent Hub's own. */
-export function retroTodo(task: Pick<Task, "id" | "repoId" | "repoName">, candidate: RetroCandidate): { title: string; description: string; repoId?: string } {
+export function retroTodo(
+  task: Pick<Task, "id" | "repoId" | "repoName">,
+  candidate: RetroCandidate,
+  standards?: CodingStandards,
+): { title: string; description: string; repoId?: string } {
   const evidence = candidate.evidence.map((ref) => `  - ${evidenceLine(ref)}`);
   return {
     title: truncate(candidate.title, 200),
@@ -228,6 +284,9 @@ export function retroTodo(task: Pick<Task, "id" | "repoId" | "repoName">, candid
       `- Expected effect: ${candidate.expectedEffect}`,
       ...(candidate.netLines !== undefined ? [`- Net change: ${candidate.netLines > 0 ? "+" : ""}${candidate.netLines} lines of steering text`] : []),
       ...(candidate.dedupe ? [`- Related: ${candidate.dedupe}`] : []),
+      ...(candidate.category === "standards" && candidate.target === "repo" && standards
+        ? [`- Coding standards: ${describeStandardsSource(standards)}. A rule the code reviewer does not load has no effect.`]
+        : []),
       `- Evidence from task ${task.id}:`,
       ...evidence,
       "",

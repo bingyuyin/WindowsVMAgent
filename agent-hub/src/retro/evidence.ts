@@ -1,4 +1,19 @@
-import { ROLE_LABELS, type AgentRole, type ContextSkill, type RepoContext, type RetroMetrics, type Stage, type Task, type TaskEvent } from "../types.ts";
+import { isAutoLoadedInstruction } from "../context.ts";
+import {
+  isReviewerRole,
+  ROLE_LABELS,
+  type AgentRole,
+  type CodingStandards,
+  type ContextSkill,
+  type InstructionScope,
+  type RepoContext,
+  type RetroMetrics,
+  type Severity,
+  type Stage,
+  type Task,
+  type TaskEvent,
+} from "../types.ts";
+import { normalizeRepoPath } from "../standards.ts";
 import { truncate } from "../util.ts";
 
 /**
@@ -158,13 +173,24 @@ class Excerpts {
 
 const MAX_GAPS = 30;
 const MAX_STAGE_COMMENTS = 30;
+const MAX_REVIEW_COMMENTS = 20;
 const MAX_NOTABLE = 40;
 const MAX_FAILED_TOOLS = 20;
 const MAX_QUESTIONS = 10;
 const MAX_REPEATS = 8;
+/** Other tasks of the repository the evidence shows (those with review comments or change requests), and how much of each. */
+const MAX_HISTORY_TASKS = 8;
+const MAX_HISTORY_COMMENTS = 5;
+const MAX_HISTORY_REQUESTS = 2;
 const SHELL_TOOLS = new Set(["powershell", "bash", "shell", "pwsh", "cmd", "sh"]);
 const READ_TOOLS = new Set(["view", "read_file"]);
 const EDIT_TOOLS = new Set(["edit", "create", "str_replace_editor", "write_file", "apply_patch"]);
+/** Roles that write or review code: whether they loaded the repository's coding standards is evidence. */
+const STANDARDS_ROLES: ReadonlySet<AgentRole> = new Set(["coder", "resolver", "fixer", "code-reviewer", "lead-reviewer", "peer-reviewer"]);
+/** Folders of instruction files the Copilot runtime loads by itself. */
+const INSTRUCTION_FOLDER = /^(\.github\/instructions|\.claude\/rules)(\/|$)/i;
+const SEVERITY_ORDER: readonly Severity[] = ["blocker", "major", "minor", "nit"];
+const bySeverity = <T extends { severity: Severity }>(a: T, b: T) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity);
 
 /** What the hub tells the retro agent about the run, and what it shows the user. */
 export interface RetroEvidence {
@@ -172,6 +198,17 @@ export interface RetroEvidence {
   /** The sanitized bundle (serialized into the retro agent's prompt). */
   bundle: Record<string, unknown>;
   gaps: string[];
+  /** The other tasks of the repository the bundle shows (`repositoryHistory`). */
+  history: string[];
+}
+
+export interface EvidenceOptions {
+  /** Where the repository keeps its coding standards: the evidence says which of them the agents loaded. */
+  standards?: CodingStandards;
+  /** Which agents each path-specific instruction file is for (an instruction file reaches an agent without a read). */
+  instructionScopes?: readonly InstructionScope[];
+  /** Other finished tasks of the repository, most recent first: their review comments show what recurs. */
+  history?: readonly Task[];
 }
 
 interface AgentActivity {
@@ -204,7 +241,7 @@ const top = (map: Map<string, number>, count: number, min = 1) =>
     .slice(0, count);
 
 /** Computes the metrics and the sanitized bundle of a task's run from its record and its whole timeline. */
-export function collectEvidence(task: Task, events: readonly TaskEvent[]): RetroEvidence {
+export function collectEvidence(task: Task, events: readonly TaskEvent[], options: EvidenceOptions = {}): RetroEvidence {
   const excerpts = new Excerpts();
   const activity = new Map<AgentRole, AgentActivity>();
   const notable: Array<Record<string, unknown>> = [];
@@ -282,6 +319,7 @@ export function collectEvidence(task: Task, events: readonly TaskEvent[]): Retro
   const stages = task.stages.map((stage) => stageEvidence(stage, excerpts));
   const agents = (task.agents ?? []).map((info) => {
     const seen = activity.get(info.role);
+    const standards = standardsUse(options.standards, options.instructionScopes ?? [], info, seen);
     return {
       role: info.role,
       label: ROLE_LABELS[info.role],
@@ -304,6 +342,7 @@ export function collectEvidence(task: Task, events: readonly TaskEvent[]): Retro
       ...(info.repoSkills?.length ? { requiredRepoSkills: info.repoSkills } : {}),
       skillsLoaded: info.loadedSkills ?? seen?.skillsLoaded ?? [],
       ...(info.profiles?.length ? { profiles: info.profiles.map((profile) => profile.path) } : {}),
+      ...(standards ? { codingStandards: standards } : {}),
     };
   });
 
@@ -311,6 +350,7 @@ export function collectEvidence(task: Task, events: readonly TaskEvent[]): Retro
   const reviews = task.stages.flatMap((stage) => stage.rounds.flatMap((round) => (round.review && round.review.by !== "user" ? [round.review] : [])));
   const minutes = task.startedAt && task.finishedAt ? Math.max(0, Math.round((Date.parse(task.finishedAt) - Date.parse(task.startedAt)) / 60_000)) : undefined;
   const codeReview = task.review ? codeReviewEvidence(task, excerpts) : undefined;
+  const history = options.history?.length ? historyEvidence(task, options.history, excerpts) : undefined;
   const metrics: RetroMetrics = {
     attempts: task.attempt,
     ...(minutes !== undefined ? { minutes } : {}),
@@ -380,9 +420,10 @@ export function collectEvidence(task: Task, events: readonly TaskEvent[]): Retro
     ...(notable.length ? { warningsAndErrors: notable } : {}),
     ...(failedTools.length ? { failedToolCalls: failedTools } : {}),
     ...(questions.length ? { questionsToTheUser: questions } : {}),
+    ...(history?.tasks.length ? { repositoryHistory: { tasks: history.tasks, ...(history.files.length ? { filesCommentedInSeveralTasks: history.files } : {}) } } : {}),
   };
   metrics.redactions = excerpts.redactions;
-  return { metrics, bundle, gaps: excerpts.gaps };
+  return { metrics, bundle, gaps: excerpts.gaps, history: history?.ids ?? [] };
 }
 
 function stageEvidence(stage: Stage, excerpts: Excerpts): Record<string, unknown> {
@@ -457,14 +498,19 @@ function codeReviewEvidence(task: Task, excerpts: Excerpts): Record<string, unkn
   const review = task.review!;
   const curated = review.curated ?? [];
   const entries = review.rounds.flatMap((round) => round.entries);
+  // The comments as the user has them (kept, dropped, edited, added), or as the lead reviewer wrote them.
+  const final = curated.length ? curated : (review.final?.comments ?? []);
+  const shown = [...final].sort(bySeverity).slice(0, MAX_REVIEW_COMMENTS);
+  if (shown.length < final.length) excerpts.gap(`Code review: ${final.length - shown.length} lower-severity final comments left out.`);
+  const dropped = review.final?.dropped ?? [];
   return {
     files: review.files?.length ?? 0,
     ...(review.shortStat ? { shortStat: review.shortStat } : {}),
     rounds: review.rounds.map((round) => ({ n: round.n, phase: round.phase, entries: round.entries.map((entry) => entry.role) })),
-    comments: review.comments.length,
+    reviewerComments: review.comments.length,
     withdrawn: review.comments.filter((comment) => comment.withdrawn).length,
     fallbacks: entries.filter((entry) => entry.fallback).length,
-    ...(review.final ? { finalComments: review.final.comments.length, droppedByLead: review.final.dropped.length } : {}),
+    ...(review.final ? { finalComments: review.final.comments.length, droppedByLead: dropped.length } : {}),
     ...(review.signoff ? { peerAgreed: review.signoff.agreed, objections: review.signoff.objections.length } : {}),
     ...(curated.length
       ? {
@@ -474,13 +520,181 @@ function codeReviewEvidence(task: Task, excerpts: Excerpts): Record<string, unkn
             edited: curated.filter((comment) => comment.original).length,
             addedByUser: curated.filter((comment) => comment.addedByUser).length,
           },
-          droppedByUser: curated
-            .filter((comment) => comment.decision === "drop")
-            .slice(0, 10)
-            .map((comment) => ({ id: comment.id, severity: comment.severity, body: excerpts.take(comment.body, 240, `Final comment ${comment.id}`) })),
         }
       : {}),
+    ...(shown.length
+      ? {
+          comments: shown.map((comment) => {
+            const own = comment as Partial<(typeof curated)[number]>;
+            return {
+              id: comment.id,
+              severity: comment.severity,
+              ...(comment.file ? { file: comment.file } : {}),
+              ...(comment.sources?.length ? { from: comment.sources } : {}),
+              body: excerpts.take(comment.body, 280, `Final comment ${comment.id}`),
+              ...(own.decision ? { userDecision: own.decision } : {}),
+              ...(own.original
+                ? {
+                    editedByUser: {
+                      ...(own.original.severity !== comment.severity ? { severityWas: own.original.severity } : {}),
+                      reviewersText: excerpts.take(own.original.body, 200, `The reviewers' version of ${comment.id}`),
+                    },
+                  }
+                : {}),
+              ...(own.addedByUser ? { addedByUser: true } : {}),
+              ...(own.objection ? { peerObjection: excerpts.take(own.objection, 200, `The peer reviewer's objection to ${comment.id}`) } : {}),
+            };
+          }),
+        }
+      : {}),
+    ...(dropped.length
+      ? { droppedByLeadReasons: dropped.slice(0, 10).map((entry) => ({ comment: entry.commentId, reason: excerpts.take(entry.reason, 200, `Why the lead reviewer dropped ${entry.commentId}`) })) }
+      : {}),
   };
+}
+
+/**
+ * Which of the repository's coding standards reached an agent that writes or reviews code - the locations and the
+ * instruction files the code reviewer loads: a skill it loaded, a file it viewed (in a folder or skill: any file there)
+ * or its agent profile (`loaded`); an instruction file it got without a read, as the Copilot runtime loads them and the
+ * hub gives review-only ones to reviewers (`inInstructions`; path-specific ones apply to the files they name); or
+ * neither (`notLoaded`). An instruction file the repository keeps from the agent is left out, as are generated files
+ * and files not yet in the repository.
+ */
+function standardsUse(
+  standards: CodingStandards | undefined,
+  scopes: readonly InstructionScope[],
+  info: NonNullable<Task["agents"]>[number],
+  seen: AgentActivity | undefined,
+): { loaded: string[]; inInstructions?: string[]; notLoaded: string[] } | undefined {
+  if (!standards || !STANDARDS_ROLES.has(info.role)) return undefined;
+  const homes: Array<Pick<CodingStandards["locations"][number], "path" | "kind" | "skill">> = [];
+  for (const location of [
+    ...(standards.locations ?? []).filter((item) => item.exists && !item.generated),
+    ...(standards.reviewerInstructions ?? []).map((file) => ({ path: file, kind: "file" as const })),
+  ]) {
+    if (!homes.some((home) => home.path.toLowerCase() === location.path.toLowerCase())) homes.push(location);
+  }
+  if (!homes.length) return undefined;
+  const skills = new Set([...(info.loadedSkills ?? []), ...(seen?.skillsLoaded ?? [])].map((name) => name.toLowerCase()));
+  const viewed = [...(seen?.views.keys() ?? []), ...(info.profiles ?? []).map((profile) => profile.path)].map((file) => normalizeRepoPath(file).toLowerCase());
+  const scopeOf = new Map(scopes.map((scope) => [scope.path.toLowerCase(), scope.excludeAgent]));
+  const keptFrom = (file: string) => scopeOf.get(file.toLowerCase()) === (isReviewerRole(info.role) ? "code-review" : "coding-agent");
+  const loaded: string[] = [];
+  const inInstructions: string[] = [];
+  const notLoaded: string[] = [];
+  for (const location of homes) {
+    const at = location.path.toLowerCase();
+    const folder = location.kind === "folder" ? at : location.kind === "skill" ? at.split("/").slice(0, -1).join("/") : "";
+    const name = location.skill ?? location.path;
+    if ((location.skill && skills.has(location.skill.toLowerCase())) || viewed.some((file) => file === at || (folder && file.startsWith(`${folder}/`)))) loaded.push(name);
+    else if (location.kind === "folder") (INSTRUCTION_FOLDER.test(location.path) ? inInstructions : notLoaded).push(name);
+    else if (keptFrom(location.path)) continue;
+    else (isAutoLoadedInstruction(location.path) ? inInstructions : notLoaded).push(name);
+  }
+  return { loaded, ...(inInstructions.length ? { inInstructions } : {}), notLoaded };
+}
+
+/**
+ * Review comments and change requests of the repository's other finished tasks (test failures left out): what recurs
+ * across tasks is the strongest sign of a missing or unclear coding standard. A record that cannot be read is skipped.
+ */
+function historyEvidence(
+  current: Task,
+  tasks: readonly Task[],
+  excerpts: Excerpts,
+): { tasks: Array<Record<string, unknown>>; ids: string[]; files: Array<{ file: string; tasks: string[] }> } {
+  const shown: Array<Record<string, unknown>> = [];
+  const ids: string[] = [];
+  const files = new Map<string, Set<string>>();
+  const note = (file: string | undefined, id: string) => {
+    if (!file) return;
+    const key = normalizeRepoPath(file);
+    if (!key) return;
+    const set = files.get(key) ?? new Set<string>();
+    set.add(id);
+    files.set(key, set);
+  };
+  for (const comment of commentsOf(current)) note(comment.file, current.id);
+  for (const task of tasks) {
+    if (shown.length >= MAX_HISTORY_TASKS) break;
+    if (task?.id === current.id) continue;
+    try {
+      const comments = commentsOf(task);
+      const requests = (task.changeRequests ?? []).filter((request) => typeof request?.text === "string" && request.text.trim());
+      if (!comments.length && !requests.length) continue;
+      for (const comment of comments) note(comment.file, task.id);
+      shown.push({
+        task: task.id,
+        title: excerpts.take(task.title, 160, `The title of ${task.id}`),
+        kind: task.kind,
+        status: task.status,
+        ...(task.finishedAt ? { finishedAt: task.finishedAt } : {}),
+        ...(comments.length
+          ? {
+              reviewComments: comments.length,
+              comments: [...comments]
+                .sort(bySeverity)
+                .slice(0, MAX_HISTORY_COMMENTS)
+                .map((comment) => ({
+                  id: comment.id,
+                  severity: comment.severity,
+                  where: comment.where,
+                  ...(comment.file ? { file: comment.file } : {}),
+                  ...(comment.outcome ? { outcome: comment.outcome } : {}),
+                  body: excerpts.take(comment.body, 200, `Review comment ${comment.id} of ${task.id}`),
+                })),
+            }
+          : {}),
+        ...(requests.length
+          ? { changeRequests: requests.slice(0, MAX_HISTORY_REQUESTS).map((request) => ({ id: request.id, text: excerpts.take(request.text, 240, `Change request ${request.id} of ${task.id}`) })) }
+          : {}),
+      });
+      ids.push(task.id);
+    } catch {
+      excerpts.gap(`Task ${String(task?.id ?? "?")} of the repository's history: its record could not be read.`);
+    }
+  }
+  const several = [...files.entries()]
+    .filter(([, owners]) => owners.size > 1)
+    .sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]))
+    .slice(0, 10)
+    .map(([file, owners]) => ({ file, tasks: [...owners] }));
+  return { tasks: shown, ids, files: several };
+}
+
+interface ReviewFinding {
+  id: string;
+  severity: Severity;
+  file?: string;
+  body: string;
+  /** e.g. "coding round 2" or "code review" */
+  where: string;
+  /** How it ended: addressed or declined by the author, or kept, dropped or added by the user. */
+  outcome?: string;
+}
+
+/** A task's review comments (the agents' reviews and its code review's final comments), without test failures. */
+function commentsOf(task: Task): ReviewFinding[] {
+  const found: ReviewFinding[] = [];
+  for (const stage of task.stages ?? []) {
+    for (const round of stage.rounds ?? []) {
+      const review = round.review;
+      if (!review || review.by === "user") continue;
+      for (const comment of review.comments ?? []) {
+        if (comment.test || comment.category || typeof comment.body !== "string") continue;
+        found.push({ id: comment.id, severity: comment.severity, ...(comment.file ? { file: comment.file } : {}), body: comment.body, where: `${stage.kind} round ${round.n}`, ...(comment.status !== "open" ? { outcome: comment.status } : {}) });
+      }
+    }
+  }
+  const curated = task.review?.curated ?? [];
+  for (const comment of curated.length ? curated : (task.review?.final?.comments ?? [])) {
+    if (typeof comment.body !== "string") continue;
+    const own = comment as Partial<(typeof curated)[number]>;
+    const outcome = own.addedByUser ? "added by the user" : own.decision === "drop" ? "dropped by the user" : own.original ? "edited by the user" : undefined;
+    found.push({ id: comment.id, severity: comment.severity, ...(comment.file ? { file: comment.file } : {}), body: comment.body, where: "code review", ...(outcome ? { outcome } : {}) });
+  }
+  return found;
 }
 
 // ---- The repository's agent setup ---------------------------------------------------------------------------------
@@ -492,10 +706,12 @@ export function setupEvidence(context: RepoContext | undefined): Record<string, 
   if (!context) return { note: "The hub has no record of the repository's agent setup for this task." };
   const describe = (skill: ContextSkill) => ({ name: skill.name, path: skill.path, description: truncate(skill.description, 200) });
   const ci = context.guides.filter((file) => CI_FILES.test(file));
+  const checks = context.standards?.checks;
   return {
     instructionFiles: context.instructions,
     guides: context.guides.filter((file) => !ci.includes(file)),
-    ...(ci.length ? { ciPipelines: ci } : {}),
+    // Linters, analyzers and pipelines: where a mechanical rule becomes a check.
+    ...(checks ? { checks } : ci.length ? { ciPipelines: ci } : {}),
     designDocs: context.designDocs.slice(0, 10),
     skills: context.skills.map(describe),
     ...(context.agents?.length

@@ -17,7 +17,7 @@ import { normalizeRetro } from "../src/retro/report.ts";
 import { HUB_READ_ROOTS } from "../src/retro/runner.ts";
 import { buildTaskMaterial } from "../src/taskContext.ts";
 import { TodoService } from "../src/todos.ts";
-import type { Task, TaskEvent } from "../src/types.ts";
+import type { CodingStandards, Task, TaskEvent } from "../src/types.ts";
 import { summarizeTask, type TaskSummary } from "../src/workflow/summary.ts";
 import { createHarness, git, hang, steps, submitReview, submitWork, waitFor, writeFile, type Step } from "./helpers.ts";
 
@@ -231,6 +231,198 @@ describe("retrospective evidence", () => {
     fails({ summary: "s", candidates: Array.from({ length: 13 }, () => candidate()) }, /at most 12 candidates/);
   });
 
+  test("for coding standards, the evidence shows the code review's comments as the user curated them, the repository's other tasks, and which standards the agents loaded", () => {
+    const at = "2026-01-01T10:00:00.000Z";
+    const usage = { inputTokens: 10, outputTokens: 5, premiumRequests: 1, modelCalls: 1 };
+    const standards: CodingStandards = {
+      source: "reviewer-profile",
+      via: [".github/agents/code-reviewer.agent.md"],
+      locations: [
+        { path: ".github/skills/review-principles/SKILL.md", kind: "skill", skill: "review-principles", exists: true },
+        { path: "docs/conventions.md", kind: "file", exists: true },
+        { path: "docs/rules", kind: "folder", exists: true },
+        { path: "mined.md", kind: "file", exists: true, generated: true },
+        { path: "docs/missing.md", kind: "file", exists: false },
+      ],
+      checks: { configs: [], pipelines: [] },
+    };
+    const task = {
+      id: "T-009",
+      title: "Review the async change",
+      kind: "review",
+      status: "completed",
+      attempt: 1,
+      description: "Review it",
+      stages: [],
+      review: {
+        target: { kind: "branch" },
+        rounds: [],
+        comments: [],
+        final: { changeSummary: "", assessment: "", verdict: "request_changes", comments: [], dropped: [{ commentId: "P2", reason: "Not a rule of this project" }] },
+        curated: [
+          { id: "R2", severity: "nit", body: "Trailing space", sources: ["P1"], decision: "drop" },
+          { id: "R1", severity: "minor", file: "src/a.cs", body: "Name async methods with Async", sources: ["L1"], decision: "keep", original: { body: "Rename it", severity: "major" } },
+          { id: "R3", severity: "major", file: "src/b.cs", body: "Dispose the stream", sources: ["P3"], decision: "keep", addedByUser: true, objection: "Not needed" },
+        ],
+      },
+      agents: [
+        { role: "lead-reviewer", model: "m", status: "done", turns: 2, rounds: [1], usage, loadedSkills: ["review-principles"] },
+        { role: "peer-reviewer", model: "m", status: "done", turns: 2, rounds: [1], usage },
+        { role: "planner", model: "m", status: "done", turns: 1, rounds: [], usage },
+      ],
+      sessions: [],
+      lastSeq: 1,
+    } as unknown as Task;
+    const events: TaskEvent[] = [{ seq: 1, ts: at, type: "tool.start", role: "peer-reviewer", text: "view: docs/rules/naming.md", data: { toolCallId: "1", tool: "view" } }];
+    const history = [
+      {
+        id: "T-004",
+        title: "Add the cache",
+        kind: "coding",
+        status: "completed",
+        finishedAt: at,
+        changeRequests: [{ id: "U1", text: "Use the Async suffix everywhere", attempt: 2, rounds: 1, requestedAt: at }],
+        stages: [
+          {
+            kind: "coding",
+            rounds: [
+              {
+                n: 1,
+                review: {
+                  verdict: "request_changes",
+                  comments: [
+                    { id: "C1", severity: "major", file: "src/a.cs", body: "Name async methods with Async", status: "declined" },
+                    { id: "C2", severity: "blocker", file: "tests/x.cs", body: "The test fails", status: "open", test: "X", category: "product-bug" },
+                  ],
+                },
+              },
+              { n: 2, review: { verdict: "request_changes", by: "user", comments: [{ id: "U1", severity: "major", body: "Use the Async suffix everywhere", status: "open" }] } },
+            ],
+          },
+        ],
+      },
+      { id: "T-005", title: "Nothing to say", kind: "coding", status: "completed", stages: [] },
+      { id: "T-006", title: "A broken record", kind: "coding", status: "completed", stages: 5 },
+    ] as unknown as Task[];
+    const evidence = collectEvidence(task, events, { standards, history: [task, ...history] });
+    const agents = evidence.bundle.agents as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      agents.map((agent) => [agent.role, agent.codingStandards ?? null]),
+      [
+        ["lead-reviewer", { loaded: ["review-principles"], notLoaded: ["docs/conventions.md", "docs/rules"] }],
+        ["peer-reviewer", { loaded: ["docs/rules"], notLoaded: ["review-principles", "docs/conventions.md"] }],
+        ["planner", null],
+      ],
+    );
+    const codeReview = evidence.bundle.codeReview as Record<string, unknown>;
+    assert.deepEqual(codeReview.comments, [
+      { id: "R3", severity: "major", file: "src/b.cs", from: ["P3"], body: "Dispose the stream", userDecision: "keep", addedByUser: true, peerObjection: "Not needed" },
+      { id: "R1", severity: "minor", file: "src/a.cs", from: ["L1"], body: "Name async methods with Async", userDecision: "keep", editedByUser: { severityWas: "major", reviewersText: "Rename it" } },
+      { id: "R2", severity: "nit", from: ["P1"], body: "Trailing space", userDecision: "drop" },
+    ]);
+    assert.deepEqual(codeReview.droppedByLeadReasons, [{ comment: "P2", reason: "Not a rule of this project" }]);
+    assert.deepEqual(evidence.bundle.repositoryHistory, {
+      tasks: [
+        {
+          task: "T-004",
+          title: "Add the cache",
+          kind: "coding",
+          status: "completed",
+          finishedAt: at,
+          reviewComments: 1,
+          comments: [{ id: "C1", severity: "major", where: "coding round 1", file: "src/a.cs", outcome: "declined", body: "Name async methods with Async" }],
+          changeRequests: [{ id: "U1", text: "Use the Async suffix everywhere" }],
+        },
+      ],
+      filesCommentedInSeveralTasks: [{ file: "src/a.cs", tasks: ["T-009", "T-004"] }],
+    });
+    assert.deepEqual(evidence.history, ["T-004"], "the task itself and tasks with nothing to say are left out");
+    assert.deepEqual(evidence.gaps, ["Task T-006 of the repository's history: its record could not be read."]);
+    // Instruction files reach the agents without a read; one the repository keeps from an agent is not its business.
+    const instructions: CodingStandards = {
+      source: "instructions",
+      locations: [
+        { path: ".github/instructions/cs.instructions.md", kind: "file", exists: true },
+        { path: ".github/instructions/review.instructions.md", kind: "file", exists: true },
+        { path: ".github/instructions/style.instructions.md", kind: "file", exists: true },
+        { path: ".claude/rules", kind: "folder", exists: true },
+        { path: "docs/conventions.md", kind: "file", exists: true },
+      ],
+      checks: { configs: [], pipelines: [] },
+    };
+    const instructionScopes = [
+      { path: ".github/instructions/review.instructions.md", excludeAgent: "coding-agent" as const },
+      { path: ".github/instructions/style.instructions.md", excludeAgent: "code-review" as const },
+    ];
+    const coding = { ...task, agents: [{ role: "coder", model: "m", status: "done", turns: 1, rounds: [1], usage }, task.agents![0]] } as unknown as Task;
+    assert.deepEqual(
+      (collectEvidence(coding, [], { standards: instructions, instructionScopes }).bundle.agents as Array<Record<string, unknown>>).map((agent) => [agent.role, agent.codingStandards]),
+      [
+        ["coder", { loaded: [], inInstructions: [".github/instructions/cs.instructions.md", ".github/instructions/style.instructions.md", ".claude/rules"], notLoaded: ["docs/conventions.md"] }],
+        ["lead-reviewer", { loaded: [], inInstructions: [".github/instructions/cs.instructions.md", ".github/instructions/review.instructions.md", ".claude/rules"], notLoaded: ["docs/conventions.md"] }],
+      ],
+    );
+    // Without them, the bundle is as before.
+    const plain = collectEvidence(task, events);
+    assert.deepEqual([plain.history, plain.bundle.repositoryHistory, (plain.bundle.agents as Array<Record<string, unknown>>)[0]!.codingStandards], [[], undefined, undefined]);
+  });
+
+  test("proposals may cite the repository's other tasks, and a coding-standards rule must go where the code reviewer loads its standards", () => {
+    const task = { id: "T-009", lastSeq: 20 };
+    const standards: CodingStandards = {
+      source: "reviewer-profile",
+      via: [".github/agents/code-reviewer.agent.md"],
+      locations: [
+        { path: ".github/skills/review-principles/SKILL.md", kind: "skill", skill: "review-principles", exists: true },
+        { path: "mined.md", kind: "file", exists: true, generated: true },
+      ],
+      checks: { configs: [], pipelines: [] },
+    };
+    const options = { history: ["T-004", "T-006"], standards };
+    const rule = (artifact: string, extra: Partial<Candidate> = {}) => candidate({ category: "standards", target: "repo", fix_type: "rule", artifact, ...extra });
+    const result = normalizeRetro(
+      {
+        summary: "s",
+        candidates: [
+          rule(".github/skills/review-principles/references/async.md", {
+            evidence: [
+              { agent: "lead-reviewer", task: "t-004", note: "C1 asked for the Async suffix too" },
+              { task: "T-009", event_seq: 3, note: "R1 again" },
+            ],
+          }),
+          rule(".\\.github\\agents\\code-reviewer.agent.md"),
+          candidate({ category: "standards", target: "repo", fix_type: "pointer", artifact: "AGENTS.md" }),
+          candidate({ category: "standards", target: "ci", fix_type: "check", artifact: ".editorconfig" }),
+        ],
+      },
+      task,
+      options,
+    );
+    assert.deepEqual(result.candidates[0]!.evidence, [
+      { role: "lead-reviewer", task: "T-004", note: "C1 asked for the Async suffix too" },
+      { seq: 3, note: "R1 again" },
+    ]);
+    assert.deepEqual(
+      result.candidates.map((item) => item.artifact),
+      [".github/skills/review-principles/references/async.md", ".\\.github\\agents\\code-reviewer.agent.md", "AGENTS.md", ".editorconfig"],
+    );
+    const fails = (input: unknown, error: RegExp) => assert.throws(() => normalizeRetro(input, task, options), error);
+    fails(
+      { summary: "s", candidates: [candidate(), rule("AGENTS.md")] },
+      /^Error: candidates\[1\]\.artifact: AGENTS\.md is not where the code reviewer loads its coding standards, so a rule there would have no effect\. Put the rule in one of: \.github\/skills\/review-principles\/SKILL\.md, \.github\/agents\/code-reviewer\.agent\.md \(or a file in one of their folders or skills\)\. A mechanical rule is a check/,
+    );
+    fails({ summary: "s", candidates: [rule("mined.md")] }, /mined\.md is not where the code reviewer loads/);
+    fails({ summary: "s", candidates: [rule("../review-principles/SKILL.md")] }, /is not where the code reviewer loads/);
+    fails({ summary: "s", candidates: [candidate({ evidence: [{ task: "T-999", note: "n" }] })] }, /evidence\[0\]\.task: T-999 is not a task of the evidence \(other tasks: T-004, T-006\)/);
+    fails({ summary: "s", candidates: [candidate({ evidence: [{ task: "T-004", event_seq: 2, note: "n" }] })] }, /evidence\[0\]\.event_seq: the evidence has no events of T-004/);
+    // A retrospective with no standards or history to check against.
+    assert.equal(normalizeRetro({ summary: "s", candidates: [rule("AGENTS.md")] }, task).candidates[0]!.artifact, "AGENTS.md");
+    assert.throws(
+      () => normalizeRetro({ summary: "s", candidates: [candidate({ evidence: [{ task: "T-004", note: "n" }] })] }, task),
+      /T-004 is not a task of the evidence \(it shows no other tasks\)/,
+    );
+  });
+
   test("the retro agent reads only its copy of the repository and the hub folders it was given, and runs no commands and no web or MCP tools", () => {
     const cwd = path.resolve("/hub/data/worktrees/retro/T-001-abc");
     const prompts = path.resolve("/hub/src/agents");
@@ -268,6 +460,8 @@ describe("retrospectives of tasks", () => {
       sessionId?: string;
       summary?: TaskSummary["retro"];
     } | null = null;
+    // The repository's earlier task, whose review comment the retrospective sees.
+    let earlier = "";
     const retroStep: Step = async (spec, prompt) => {
       // Any event of its session is a sign of life, which the Agents page shows.
       spec.observer.onHeartbeat();
@@ -284,27 +478,61 @@ describe("retrospectives of tasks", () => {
       if (spec.submit.kind !== "retro") throw new Error("the retro agent submits a retrospective");
       const submit = spec.submit;
       await assert.rejects(async () => submit.onSubmit({ summary: "s", candidates: [candidate({ evidence: [{ note: "n", event_seq: 9999 }] })] }), /9999 is not an event of this task/);
+      // A coding-standards rule goes where the code reviewer loads its standards.
+      await assert.rejects(
+        async () => submit.onSubmit({ summary: "s", candidates: [candidate({ target: "repo", category: "standards", fix_type: "rule", artifact: "AGENTS.md" })] }),
+        /AGENTS\.md is not where the code reviewer loads its coding standards, so a rule there would have no effect\. Put the rule in one of: CODING_STANDARDS\.md, \.github\/instructions\/review\.instructions\.md \(or a file/,
+      );
       await submit.onSubmit({
         summary: "One review round was spent on a missing null check.",
         candidates: [
           candidate({ severity: "low", target: "hub", category: "tool-economy", fix_type: "script", artifact: "skills/coding-best-practices/SKILL.md", title: "Point coders at the test script" }),
-          candidate({ severity: "high", target: "repo", category: "standards", fix_type: "rule", artifact: "AGENTS.md", title: "Say where null checks go", net_lines: 2 }),
+          candidate({
+            severity: "high",
+            target: "repo",
+            category: "standards",
+            fix_type: "rule",
+            artifact: "CODING_STANDARDS.md",
+            title: "Say where null checks go",
+            net_lines: 2,
+            evidence: [{ agent: "code-reviewer", task: earlier, note: "C1 asked for an upper-case constant" }],
+          }),
         ],
       });
     };
     const h = createHarness(
       {
-        coder: [steps(writeFile("a.js", "export const a = 1;\n"), submitWork("Add a.js"))],
-        "code-reviewer": [submitReview("approve")],
+        coder: [steps(writeFile("a.js", "export const a = 1;\n"), submitWork("Add a.js")), steps(writeFile("b.js", "export const B = 1;\n"), submitWork("Add b.js"))],
+        resolver: [steps(writeFile("a.js", "export const A = 1;\n"), submitWork("Renamed it", [{ comment_id: "C1", status: "addressed", note: "Done" }]))],
+        "code-reviewer": [submitReview("request_changes", [{ severity: "major", file: "a.js", body: "Name the constant in upper case" }]), submitReview("approve"), submitReview("approve")],
         retro: [retroStep],
       },
-      { files: { ".github/skills/api-style/SKILL.md": "---\nname: api-style\ndescription: How the APIs look\n---\n# API style\n" } },
+      {
+        files: {
+          ".github/skills/api-style/SKILL.md": "---\nname: api-style\ndescription: How the APIs look\n---\n# API style\n",
+          "CODING_STANDARDS.md": "# Coding standards\n\n- Name constants in upper case.\n",
+          // For code review only: the hub gives it to the reviewers and keeps it from the coders.
+          ".github/instructions/review.instructions.md": "---\napplyTo: '**'\nexcludeAgent: coding-agent\n---\nFlag mutable exports.\n",
+        },
+      },
     );
     try {
+      const first = await h.runner.submit({ description: "Add a.js", kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      earlier = first.id;
+      assert.equal(h.store.getTask(first.id)!.status, "completed");
+      assert.equal(h.store.getTask(first.id)!.context?.standards?.source, "default", "the repository's CODING_STANDARDS.md (before its instruction files)");
+      // Where the standards are, set for the repository: tasks and retrospectives from now on go by it.
+      h.store.updateRepo("sample", { standards: ["CODING_STANDARDS.md"] });
       const created = await h.runner.submit({ description: "Add a.js. The staging password=hunter2 must not leak.", kind: "coding", repoId: "sample" });
       await h.runner.idle();
       const task = h.store.getTask(created.id)!;
       assert.equal(task.status, "completed");
+      assert.equal(task.context?.standards?.source, "hub-config");
+      const timeline = await h.store.readEvents(task.id);
+      assert.match(timeline.find((event) => (event.data as { context?: boolean } | undefined)?.context)?.text ?? "", /coding standards: 1 location\(s\) set in the hub/);
+      assert.match(h.driver.prompts.coder![1]!, /- Coding standards \(where this repository keeps its coding rules; read the ones that apply to your change and follow them\): `CODING_STANDARDS\.md`\n/);
+      assert.match(h.driver.prompts["code-reviewer"]![2]!, /- Coding standards \(where this repository keeps the rules code review applies; read the ones that apply to the change and review against them\): `CODING_STANDARDS\.md`\n/);
       fs.writeFileSync(path.join(h.repoPath, "staged.txt"), "x\n");
       git(h.repoPath, "add", "staged.txt");
       // A record loaded by Data sync could name folders outside the repository: the retro agent goes by the copy's.
@@ -348,6 +576,37 @@ describe("retrospectives of tasks", () => {
       assert.doesNotMatch(prompt, /hunter2/);
       assert.match(prompt, /## The repository's agent setup \(at the task's base commit\)/);
 
+      // Coding standards: where the code reviewer loads them, which of them the agents loaded, and the repository's other tasks.
+      assert.deepEqual(
+        [retro.standards?.source, retro.standards?.locations.map((location) => [location.path, location.exists, location.lines]), retro.standards?.reviewerInstructions, retro.history],
+        ["hub-config", [["CODING_STANDARDS.md", true, 3]], [".github/instructions/review.instructions.md"], [earlier]],
+      );
+      assert.match(
+        prompt,
+        /## Where this repository keeps its coding standards\n\nWhere the hub found them: set for this repository in Agent Hub \(Repositories page\)\.\n\n- `CODING_STANDARDS\.md` \(3 lines\) - Coding standards\n- The code reviewer also loads these instruction files: `\.github\/instructions\/review\.instructions\.md`\n/,
+      );
+      const [bundleJson, setupJson] = prompt.split("```json\n").slice(1).map((block) => block.split("\n```")[0]!);
+      const bundle = JSON.parse(bundleJson!) as Record<string, any>;
+      assert.deepEqual(JSON.parse(setupJson!).checks, { configs: [], pipelines: [] }, "the checks the repository has: none");
+      assert.deepEqual(
+        bundle.agents.map((agent: Record<string, unknown>) => [agent.role, agent.codingStandards]),
+        [
+          ["coder", { loaded: [], notLoaded: ["CODING_STANDARDS.md"] }],
+          ["code-reviewer", { loaded: [], inInstructions: [".github/instructions/review.instructions.md"], notLoaded: ["CODING_STANDARDS.md"] }],
+        ],
+      );
+      assert.deepEqual(
+        bundle.repositoryHistory.tasks.map((entry: Record<string, unknown>) => [entry.task, entry.comments]),
+        [[earlier, [{ id: "C1", severity: "major", where: "coding round 1", file: "a.js", outcome: "addressed", body: "Name the constant in upper case" }]]],
+      );
+      assert.deepEqual(retro.candidates[0]!.evidence, [{ role: "code-reviewer", task: earlier, note: "C1 asked for an upper-case constant" }]);
+      assert.match(
+        h.runner.retroTodo(task.id, "R1").description,
+        new RegExp(
+          `\\n- Coding standards: set for this repository in Agent Hub \\(Repositories page\\)\\. A rule the code reviewer does not load has no effect\\.\\n- Evidence from task ${task.id}:\\n  - Code reviewer \\(task ${earlier}\\): C1 asked for an upper-case constant\\n`,
+        ),
+      );
+
       // The Agents page sees the retrospective agent at work, and the manager's messages with it.
       assert.deepEqual(
         { ...summary, startedAt: undefined, heartbeatAt: Boolean(summary?.heartbeatAt) },
@@ -386,7 +645,7 @@ describe("retrospectives of tasks", () => {
       assert.throws(() => h.runner.decideRetro(task.id, "R9", "accepted"), /The retrospective has no proposal R9/);
       const markdown = h.runner.retroAsMarkdown(task.id).markdown;
       assert.match(markdown, /^# Retrospective of T-\d+: /);
-      assert.match(markdown, /## Repository\n\n### R1: Say where null checks go\n\nhigh · standards · rule · `AGENTS\.md` · net \+2 lines/);
+      assert.match(markdown, /## Repository\n\n### R1: Say where null checks go\n\nhigh · standards · rule · `CODING_STANDARDS\.md` · net \+2 lines/);
       assert.match(markdown, /## Agent Hub\n\n### R2: Point coders at the test script/);
       const material = await buildTaskMaterial(h.store, task);
       assert.match(material.files.find((file) => file.path === "retro.md")?.content ?? "", /### R1: Say where null checks go/, "chats about the task see it");

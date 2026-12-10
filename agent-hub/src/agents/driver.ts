@@ -68,7 +68,7 @@ export interface RetroSubmissionInput {
     artifact: string;
     title: string;
     proposal: string;
-    evidence: Array<{ agent?: string; event_seq?: number; note: string }>;
+    evidence: Array<{ agent?: string; task?: string; event_seq?: number; note: string }>;
     expected_effect: string;
     net_lines?: number;
     dedupe?: string;

@@ -167,6 +167,18 @@ export class Store {
     writeJsonAtomic(this.paths.repos, this.repoList);
   }
 
+  /** Changes a registered repository's settings (an empty list of standards: let the hub find them). */
+  updateRepo(id: string, patch: { standards?: string[] }): Repo | undefined {
+    const repo = this.getRepo(id);
+    if (!repo) return undefined;
+    if ("standards" in patch) {
+      if (patch.standards?.length) repo.standards = patch.standards;
+      else delete repo.standards;
+    }
+    writeJsonAtomic(this.paths.repos, this.repoList);
+    return repo;
+  }
+
   // ---- To-do list -----------------------------------------------------------------------
 
   get todos(): readonly Todo[] {
