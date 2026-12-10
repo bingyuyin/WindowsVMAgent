@@ -1,5 +1,6 @@
 import { get, setUiBuild } from "./lib/api.js";
 import { clear, h, setContent, spinner, toast } from "./lib/dom.js";
+import { needsTriage } from "./lib/retro.js";
 import { dropChat, mergeComm, needsModels, notify, state, subscribe, upsertChat } from "./lib/store.js";
 import { agentsView } from "./views/agents.js";
 import { chatView } from "./views/chat.js";
@@ -7,6 +8,7 @@ import { loginView } from "./views/login.js";
 import { modelsView, resetModelsCache } from "./views/models.js";
 import { newTaskView } from "./views/newTask.js";
 import { reposView } from "./views/repos.js";
+import { retrosView } from "./views/retros.js";
 import { settingsView } from "./views/settings.js";
 import { taskDetailView } from "./views/taskDetail.js";
 import { tasksView } from "./views/tasks.js";
@@ -17,6 +19,7 @@ const nav = document.getElementById("nav");
 const account = document.getElementById("account");
 const todoCount = document.getElementById("todo-count");
 const chatCount = document.getElementById("chat-count");
+const retroCount = document.getElementById("retro-count");
 
 const ROUTES = [
   { pattern: /^#\/login$/, view: loginView, public: true },
@@ -28,6 +31,7 @@ const ROUTES = [
   { pattern: /^#\/chat(?:\/([\w-]+))?(?:\?([^#]*))?$/, view: chatView, nav: "chat", wide: true },
   { pattern: /^#\/todos$/, view: todosView, nav: "todos" },
   { pattern: /^#\/agents$/, view: agentsView, nav: "agents", wide: true },
+  { pattern: /^#\/retros$/, view: retrosView, nav: "retros" },
   { pattern: /^#\/repos$/, view: reposView, nav: "repos" },
   { pattern: /^#\/settings$/, view: settingsView, nav: "settings" },
 ];
@@ -123,6 +127,14 @@ function renderChatCount() {
   chatCount.title = `${waiting} chat${waiting === 1 ? "" : "s"} waiting for your approval`;
 }
 
+/** The number of retrospectives with proposals the user has not decided on, next to the Retrospectives link. */
+function renderRetroCount() {
+  const waiting = [...state.tasks.values()].filter((task) => needsTriage(task.retro)).length;
+  retroCount.hidden = waiting === 0;
+  retroCount.textContent = String(waiting);
+  retroCount.title = `${waiting} retrospective${waiting === 1 ? "" : "s"} with proposals to triage`;
+}
+
 function connect() {
   let hellos = 0;
   const stream = new EventSource("/api/stream");
@@ -215,6 +227,7 @@ subscribe((kind) => {
   if (kind === "auth" || kind === "settings") route();
   if (kind === "todos") renderTodoCount();
   if (kind === "chats") renderChatCount();
+  if (kind === "tasks") renderRetroCount();
 });
 
 const describeBuild = (build) => (build ? `v${build.version}${build.commit ? ` (${build.commit})` : ""}` : "");

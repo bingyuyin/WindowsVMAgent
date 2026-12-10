@@ -30,6 +30,7 @@ import {
   worksDetached,
 } from "../lib/dom.js";
 import { renderDiff, renderMarkdown } from "../lib/markdown.js";
+import { labelOf, RETRO_CATEGORIES, RETRO_SEVERITY, RETRO_STATUS, RETRO_TARGETS } from "../lib/retro.js";
 import { standardsSourceLabel, standardsView } from "../lib/standards.js";
 import { state, subscribe } from "../lib/store.js";
 import { loadModels, modelOptions } from "./models.js";
@@ -156,22 +157,6 @@ const REVISION_LABELS = { added: "new", revised: "changed", removed: "removed" }
 const roundsTabLabel = (task) => (task.stages.length && task.stages.every((stage) => stage.kind === "testing") ? "Test runs" : "Rounds");
 
 // ---- Retrospectives ------------------------------------------------------------------------------
-const RETRO_STATUS = { running: ["Running", "info"], done: ["Done", "success"], failed: ["Failed", "danger"], cancelled: ["Stopped", "neutral"] };
-const RETRO_SEVERITY = { high: "danger", medium: "warning", low: "neutral" };
-const RETRO_CATEGORIES = {
-  navigation: "Navigation",
-  checks: "Automated checks",
-  standards: "Coding standards",
-  "always-loaded": "Always-loaded text",
-  "tool-economy": "Tool economy",
-  "no-op": "No-op",
-  "info-access": "Information access",
-};
-const RETRO_TARGETS = [
-  ["repo", "Repository", "The repository's agent setup: instruction files, agent profiles, skills, prompt files and the docs agents navigate by"],
-  ["ci", "CI checks", "The repository's pipelines, analyzers and checks"],
-  ["hub", "Agent Hub", "Agent Hub itself: its skills, the prompts it gives each role, its tools and workflow"],
-];
 const RETRO_DECISIONS = [
   ["accepted", "Accept"],
   ["deferred", "Defer"],
@@ -3721,7 +3706,7 @@ export function taskDetailView(root, { params }) {
       );
       return;
     }
-    const [label, cls] = RETRO_STATUS[retro.status] ?? [retro.status, "neutral"];
+    const [label, cls] = labelOf(RETRO_STATUS, retro.status) ?? [retro.status, "neutral"];
     const running = retro.status === "running";
     const tokens = (retro.usage?.inputTokens ?? 0) + (retro.usage?.outputTokens ?? 0);
     const decided = retro.candidates.filter((candidate) => candidate.decision).length;
@@ -3886,8 +3871,8 @@ export function taskDetailView(root, { params }) {
         "div",
         { class: "comment-head" },
         h("span", { class: "mono comment-id" }, candidate.id),
-        chip(candidate.severity, RETRO_SEVERITY[candidate.severity] ?? "neutral"),
-        chip(RETRO_CATEGORIES[candidate.category] ?? candidate.category, "outline"),
+        chip(candidate.severity, labelOf(RETRO_SEVERITY, candidate.severity) ?? "neutral"),
+        chip(labelOf(RETRO_CATEGORIES, candidate.category) ?? candidate.category, "outline"),
         chip(candidate.fixType, "outline"),
         h("strong", { class: "retro-title" }, candidate.title),
       ),
@@ -4065,7 +4050,7 @@ export function taskDetailView(root, { params }) {
               { class: "retro-pick-item" },
               box,
               h("span", { class: "mono" }, candidate.id),
-              chip(candidate.severity, RETRO_SEVERITY[candidate.severity] ?? "neutral"),
+              chip(candidate.severity, labelOf(RETRO_SEVERITY, candidate.severity) ?? "neutral"),
               h("span", { class: "retro-pick-title" }, candidate.title),
               h("span", { class: "muted small" }, candidate.decision ?? "undecided"),
             ),

@@ -13,6 +13,7 @@ import type { RepoService } from "../src/repos.ts";
 import { TodoService } from "../src/todos.ts";
 import type { Task, Todo } from "../src/types.ts";
 import { HttpError } from "../src/util.ts";
+import { summarizeTask } from "../src/workflow/summary.ts";
 import { bareGit, createHarness, git, steps, submitPlan, submitReview, submitWork, writeFile, type Harness } from "./helpers.ts";
 
 const httpError =
@@ -490,6 +491,8 @@ describe("data sync", () => {
       // A malformed retrospective does not cost the task: the load drops it, or the proposals that are not records.
       ["tasks/T-011/task.json", json(fakeTask("T-011", 11, 11, { retro: { status: "done", model: "m" } } as unknown as Partial<Task>))],
       ["tasks/T-012/task.json", json(fakeTask("T-012", 12, 12, { retro: { status: "done", model: "m", candidates: [null, { id: "R1", todoId: "TD-002" }] } } as unknown as Partial<Task>))],
+      // Fields of the wrong type cost only themselves in the task list (the Retrospectives page reads them there).
+      ["tasks/T-013/task.json", json(fakeTask("T-013", 13, 13, { retro: { status: "done", model: "m", summary: 5, candidates: [{ id: 7, title: { toString: 1 }, decision: "accepted" }, { id: "R2", decision: "constructor" }] } } as unknown as Partial<Task>))],
       // Files Windows treats specially, or with very long names, are not written.
       ["tasks/T-001/CON", Buffer.from("x")],
       ["tasks/T-001/nul.txt", Buffer.from("x")],
@@ -498,7 +501,7 @@ describe("data sync", () => {
       ["todos.json", json([fakeTodo("TD-001", 1, 1, { baseRef: "--upload-pack=evil" }), fakeTodo("TD-002", 2, 2, { baseRef: "release/1.0" })])],
     ]);
     const snapshot = parseSnapshot(files);
-    assert.deepEqual(snapshot.tasks.map((item) => item.task.id), ["T-001", "T-011", "T-012"]);
+    assert.deepEqual(snapshot.tasks.map((item) => item.task.id), ["T-001", "T-011", "T-012", "T-013"]);
     assert.deepEqual([...snapshot.tasks[0]!.files.keys()], ["events.jsonl"]);
     assert.deepEqual(snapshot.todos.map((item) => item.id), ["TD-002"]);
     assert.equal(snapshot.skipped, 9);
@@ -509,6 +512,12 @@ describe("data sync", () => {
     ).tasks;
     assert.equal(loaded.find((item) => item.sourceId === "T-011")!.task.retro, undefined);
     assert.deepEqual(loaded.find((item) => item.sourceId === "T-012")!.task.retro!.candidates.map((candidate) => [candidate.id, candidate.todoId]), [["R1", "TD-002"]]);
+    const listed = summarizeTask(loaded.find((item) => item.sourceId === "T-013")!.task).retro!;
+    assert.deepEqual(
+      JSON.parse(JSON.stringify([listed.summary, listed.items, listed.undecided])),
+      [null, [{ id: "", title: "", decision: "accepted" }, { id: "R2", title: "" }], 1],
+      "a decision that is none of ours leaves the proposal to triage",
+    );
     assert.throws(() => parseSnapshot(new Map([["agent-hub-data.json", json({ format: 2 })]])), httpError(400, /newer version of Agent Hub/));
   });
 

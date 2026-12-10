@@ -672,7 +672,7 @@ describe("retrospectives of tasks", () => {
         /AGENTS\.md is not where the code reviewer loads its coding standards, so a rule there would have no effect\. Put the rule in one of: CODING_STANDARDS\.md, \.github\/instructions\/review\.instructions\.md \(or a file/,
       );
       await submit.onSubmit({
-        summary: "One review round was spent on a missing null check.",
+        summary: "One review round was spent on a missing null check.\nThe rest went well.",
         candidates: [
           candidate({ severity: "low", target: "hub", category: "tool-economy", fix_type: "script", artifact: "skills/coding-best-practices/SKILL.md", title: "Point coders at the test script" }),
           candidate({
@@ -735,7 +735,7 @@ describe("retrospectives of tasks", () => {
 
       const retro = task.retro!;
       assert.equal(retro.status, "done", String(retro.error));
-      assert.equal(retro.summary, "One review round was spent on a missing null check.");
+      assert.equal(retro.summary, "One review round was spent on a missing null check.\nThe rest went well.");
       assert.deepEqual(
         retro.candidates.map((item) => [item.id, item.severity, item.target, item.title]),
         [
@@ -798,11 +798,25 @@ describe("retrospectives of tasks", () => {
       // The Agents page sees the retrospective agent at work, and the manager's messages with it.
       assert.deepEqual(
         { ...summary, startedAt: undefined, heartbeatAt: Boolean(summary?.heartbeatAt) },
-        { status: "running", model: "fake-retro", activity: "Reading the evidence", startedAt: undefined, heartbeatAt: true, toolCalls: 0, proposals: 0, undecided: 0 },
+        { status: "running", model: "fake-retro", activity: "Reading the evidence", startedAt: undefined, heartbeatAt: true, toolCalls: 0, proposals: 0, undecided: 0, items: [] },
       );
+      // The Retrospectives page lists it from the task's summary: its summary's first line and its proposals, briefly.
       assert.deepEqual(
         { ...summarizeTask(task).retro, startedAt: undefined, finishedAt: undefined },
-        { status: "done", model: "fake-retro", startedAt: undefined, finishedAt: undefined, toolCalls: 0, proposals: 2, undecided: 2 },
+        {
+          status: "done",
+          model: "fake-retro",
+          startedAt: undefined,
+          finishedAt: undefined,
+          toolCalls: 0,
+          proposals: 2,
+          undecided: 2,
+          summary: "One review round was spent on a missing null check.",
+          items: [
+            { id: "R1", severity: "high", category: "standards", target: "repo", title: "Say where null checks go" },
+            { id: "R2", severity: "low", category: "tool-economy", target: "hub", title: "Point coders at the test script" },
+          ],
+        },
       );
       const messages = h.store.recentComm({ taskId: task.id, limit: 1000 }).slice(logged);
       assert.deepEqual(
@@ -828,6 +842,11 @@ describe("retrospectives of tasks", () => {
 
       // The user triages the proposals.
       assert.equal(h.runner.decideRetro(task.id, "R1", "accepted").retro!.candidates[0]!.decision, "accepted");
+      assert.deepEqual(
+        [summarizeTask(task).retro?.undecided, summarizeTask(task).retro?.items.map((item) => item.decision ?? null)],
+        [1, ["accepted", null]],
+        "the summary follows the triage",
+      );
       assert.equal(h.runner.decideRetro(task.id, "R1", null).retro!.candidates[0]!.decision, undefined);
       assert.throws(() => h.runner.decideRetro(task.id, "R1", "maybe"), /'decision' must be one of: accepted, rejected, deferred/);
       assert.throws(() => h.runner.decideRetro(task.id, "R9", "accepted"), /The retrospective has no proposal R9/);
@@ -1026,6 +1045,7 @@ describe("retrospectives of tasks", () => {
       assert.deepEqual([repoTodo.json.todo.title, repoTodo.json.todo.repoId], ["Index the parser", "sample"]);
       assert.match(repoTodo.json.todo.description, new RegExp(`From the retrospective of ${id} \\(R1: high severity, checks, check\\)\\.$`));
       assert.deepEqual([repoTodo.json.task.retro.candidates[0].decision, repoTodo.json.task.retro.candidates[0].todoId], ["accepted", repoTodo.json.todo.id]);
+      assert.deepEqual(summarizeTask(h.store.getTask(id)!).retro?.items[0], { id: "R1", severity: "high", category: "checks", target: "repo", title: "Index the parser", decision: "accepted", todoId: repoTodo.json.todo.id });
       const again = await call("POST", `/api/tasks/${id}/retro/candidates/R1/todo`);
       assert.equal(again.status, 409);
       assert.match(again.json.error, new RegExp(`R1 is already on the to-do list as ${repoTodo.json.todo.id}`));

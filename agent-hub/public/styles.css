@@ -4065,6 +4065,46 @@ details > summary {
   flex: 1 1 auto;
   min-width: 0;
 }
+
+/* ---- Retrospectives page ------------------------------------------------------------------------- */
+
+.retros-totals {
+  margin: 6px 0 0;
+}
+.retro-row-summary {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.retro-row-counts {
+  color: var(--text-muted);
+}
+.retro-row-items {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.retro-row-items li {
+  display: grid;
+  grid-template-columns: 2em 66px 86px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.retro-row-items li > .chip {
+  justify-self: start;
+}
+.retro-row-items li.retro-row-more {
+  display: block;
+}
+.retro-row-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .standards p {
   margin: 4px 0;
 }

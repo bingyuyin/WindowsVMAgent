@@ -1,21 +1,24 @@
-import type {
-  Activity,
-  AgentInfo,
-  Phase,
-  PullRequestInfo,
-  PushInfo,
-  StageKind,
-  StageStatus,
-  Task,
-  TaskKind,
-  TaskRetro,
-  TaskStatus,
-  TestRunInfo,
-  TestStatus,
-  Usage,
-  Verdict,
+import {
+  RETRO_DECISIONS,
+  type Activity,
+  type AgentInfo,
+  type Phase,
+  type PullRequestInfo,
+  type PushInfo,
+  type RetroCandidate,
+  type RetroDecision,
+  type StageKind,
+  type StageStatus,
+  type Task,
+  type TaskKind,
+  type TaskRetro,
+  type TaskStatus,
+  type TestRunInfo,
+  type TestStatus,
+  type Usage,
+  type Verdict,
 } from "../types.ts";
-import { truncate } from "../util.ts";
+import { firstLine, truncate } from "../util.ts";
 
 export interface TaskSummary {
   id: string;
@@ -72,11 +75,15 @@ export interface TaskSummary {
   needsInput: boolean;
   /** A change request the user queued while the task runs (the start of its text). */
   queuedRequest?: { text: string; queuedAt: string; updatedAt: string };
-  /** The task's retrospective (the Agents page shows its agent at work). */
+  /** The task's retrospective (the Agents page shows its agent at work; the Retrospectives page lists it). */
   retro?: Pick<TaskRetro, "status" | "model" | "activity" | "heartbeatAt" | "startedAt" | "finishedAt" | "toolCalls" | "error"> & {
     proposals: number;
     /** Proposals the user has not decided on yet. */
     undecided: number;
+    /** The first line of the retro agent's summary. */
+    summary?: string;
+    /** Its proposals, briefly. */
+    items: Array<Pick<RetroCandidate, "id" | "severity" | "category" | "target" | "title" | "decision" | "todoId">>;
   };
   error?: string;
   stages: Array<{
@@ -95,6 +102,19 @@ export interface TaskSummary {
 export function summarizeTask(task: Task): TaskSummary {
   // A record loaded by Data sync is checked by summarizing it: a malformed retrospective must not make it fail.
   const retro = task.retro && Array.isArray(task.retro.candidates) ? task.retro : undefined;
+  const retroItems = (retro?.candidates ?? [])
+    .filter((candidate) => candidate && typeof candidate === "object")
+    .map((candidate) => ({
+      // Text only: String() throws on some JSON objects ({"toString": 1}).
+      id: typeof candidate.id === "string" ? candidate.id : "",
+      severity: candidate.severity,
+      category: candidate.category,
+      target: candidate.target,
+      title: typeof candidate.title === "string" ? truncate(candidate.title, 160) : "",
+      // A decision another hub's data spells otherwise is no decision: the proposal is still to triage.
+      ...(RETRO_DECISIONS.includes(candidate.decision as RetroDecision) ? { decision: candidate.decision } : {}),
+      ...(candidate.todoId ? { todoId: candidate.todoId } : {}),
+    }));
   return {
     id: task.id,
     title: task.title,
@@ -184,8 +204,10 @@ export function summarizeTask(task: Task): TaskSummary {
             ...(retro.finishedAt ? { finishedAt: retro.finishedAt } : {}),
             toolCalls: retro.toolCalls,
             ...(typeof retro.error === "string" && retro.error ? { error: truncate(retro.error, 300) } : {}),
-            proposals: retro.candidates.length,
-            undecided: retro.candidates.filter((candidate) => !candidate?.decision).length,
+            proposals: retroItems.length,
+            undecided: retroItems.filter((item) => !item.decision).length,
+            ...(typeof retro.summary === "string" && retro.summary.trim() ? { summary: truncate(firstLine(retro.summary), 240) } : {}),
+            items: retroItems,
           },
         }
       : {}),

@@ -41,7 +41,8 @@ of the manager, the tasks and their sub-agents, and the manager's conversation w
 **Settings → Data sync** pushes the tasks, to-dos and manager log to a `task_data/<name>` branch of a
 repository's remote and loads them on another machine (merge or replace). When a task has finished, its
 [**Retrospective**](#retrospective-improving-the-agents-environment) has an agent look back on the run
-(from sanitized evidence) and propose changes to the repository's agent setup, its CI and the hub itself.
+(from sanitized evidence) and propose changes to the repository's agent setup, its CI and the hub itself;
+the **Retrospectives** tab lists them all.
 
 ## Quick start
 
@@ -870,6 +871,19 @@ routing map or other setup of its own: whatever the repository should change com
    Hub task on the repository (for Agent Hub: on the repository that holds it) and paste `APPLY.md` as
    its request. Downloading changes nothing on the hub.
 
+The **Retrospectives** tab lists the latest retrospective of every task, live:
+- what each one found: its status (running, with what its agent is doing; done; failed; stopped), the
+  task, model and when it ran, the first line of its summary, and its proposals - how many, for the
+  repository or for Agent Hub, how many are high severity, how you decided on them and how many became
+  to-dos - listed by severity, level, title and decision (the first five when there are more than six);
+- **All**, **To triage** (done, with proposals you have not decided on), **Running**, **Done** and
+  **Failed / stopped** filters with counts;
+- a search (`/`) by task ID or name, repository, model, summary, and the proposals' titles, categories
+  and levels, and a sort: latest first (the default), oldest first, most to triage first, or by task ID.
+
+A card opens the task's Retrospective tab, where you triage, make to-dos and download. The tab's badge
+counts the retrospectives with proposals to triage.
+
 A retrospective runs alongside other tasks, keeps the task busy (it cannot be deleted or replaced by
 Data sync meanwhile) and can be stopped. The **Agents** page shows it at work (see
 [Agents view](#agents-view-the-manager-and-its-sub-agents)). Its session and copy are removed when it ends. One the hub
@@ -1110,7 +1124,7 @@ src/
 skills/                   bundled best-practice skills (SKILL.md)
 manual-skills/            skills only an explicit hub action loads, never a task's agent (retro)
 templates/                light-themed HTML templates for design and document deliverables
-public/                   no-build UI (ES modules): sign-in, models, tasks, task detail, chat, agents, repos, settings
+public/                   no-build UI (ES modules): sign-in, models, tasks, task detail, chat, agents, retrospectives, repos, settings
 test/                     node:test suites
 ```
 
