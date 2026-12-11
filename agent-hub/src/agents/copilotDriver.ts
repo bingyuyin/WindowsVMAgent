@@ -46,7 +46,13 @@ export class CopilotAgentDriver implements AgentDriver {
       disabledSkills: spec.disabledSkills,
       // Folder-level instruction files (a nested AGENTS.md) load when the agent reads files in their folders.
       enableOnDemandInstructionDiscovery: true,
-      onPermissionRequest: (request) => policy(request),
+      onPermissionRequest: (request) => {
+        const decision = policy(request);
+        if (decision.kind === "approve-once" && request.kind === "write") {
+          for (const file of writtenFiles(request, spec.workingDirectory)) spec.observer.onWrite?.(file);
+        }
+        return decision;
+      },
       onUserInputRequest: async (request) => {
         const choices = request.choices ?? [];
         const answer = await spec.askUser({
@@ -164,6 +170,12 @@ export function forwardEvent(event: SessionEvent, observer: AgentObserver, toolN
 }
 
 const ARGUMENT_KEYS = ["command", "path", "pattern", "url", "query", "description", "prompt"];
+
+/** The files a write request writes: the file it names and, for an edit of several files at once, each one it creates or changes. */
+export function writtenFiles(request: { fileName?: string; fileEdits?: ReadonlyArray<{ after?: { path: string } }> }, cwd: string): string[] {
+  const files = [request.fileName, ...(request.fileEdits ?? []).map((edit) => edit.after?.path)].filter((file): file is string => Boolean(file?.trim()));
+  return [...new Set(files.map((file) => path.resolve(cwd, file)))];
+}
 
 /** The skill a skill tool call loads, or the file a read tool views (`view`, or an editor tool's view command). */
 export function toolTarget(name: string, args: unknown, cwd: string): { skill?: string; file?: string } {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -598,7 +599,7 @@ describe("coding: unit tests pass before every review", () => {
       unrelated_failures: [{ test: "date.test.js > formats local dates", reason: "Fails without this change too; date.js is untouched" }],
     };
     const h = createHarness({
-      coder: [steps(writeFile("add.js", "export const add = (a, b) => a + b;\n"), submitWork("Added add()", [], tests))],
+      coder: [steps(writeFile("add.js", "export const add = (a, b) => a + b;\n"), writeFile("add.test.js", "// add() tests\n"), submitWork("Added add()", [], tests))],
       "code-reviewer": [
         steps((_spec, prompt) => {
           assert.match(prompt, /Failing tests the author reports as unrelated to the change/);
@@ -615,6 +616,53 @@ describe("coding: unit tests pass before every review", () => {
       assert.deepEqual(h.commands.map((entry) => entry.command), ["npm test -- add.test.js"]);
       assert.deepEqual(task.result?.unitTests?.unrelatedFailures?.map((failure) => failure.test), ["date.test.js > formats local dates"]);
       assert.match(pullRequestBody(task), /\*\*Failing tests unrelated to this change\*\* \(not fixed here\): `date\.test\.js > formats local dates`/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a unit test command written for the folder the agent's shell was in goes back to the agent before anything runs", async () => {
+    let rejection: Error | undefined;
+    let again: Error | undefined;
+    const report = (command: string) => ({ status: "passed" as const, commands: [command], total: 3, passed: 3, failed: 0 });
+    const h = createHarness(
+      {
+        coder: [
+          async (spec, prompt) => {
+            await writeFile("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")(spec, prompt);
+            try {
+              await submitWork("Added add()", [], report("cargo test --manifest-path Cargo.toml"))(spec, prompt);
+            } catch (error) {
+              rejection = error as Error;
+            }
+            await submitWork("Added add()", [], report("cargo test --manifest-path crates/core/Cargo.toml"))(spec, prompt);
+          },
+        ],
+        // The resolver insists on its command: asked once, the second submission is accepted.
+        resolver: [
+          async (spec, prompt) => {
+            const responses = [{ comment_id: "C1", status: "addressed" as const, note: "Documented add()" }];
+            try {
+              await submitWork("Documented add()", responses, report("cargo test --manifest-path Cargo.toml"))(spec, prompt);
+            } catch (error) {
+              again = error as Error;
+            }
+            await submitWork("Documented add()", responses, report("cargo test --manifest-path Cargo.toml"))(spec, prompt);
+          },
+        ],
+        "code-reviewer": [submitReview("request_changes", [{ severity: "major", body: "Document add()" }]), submitReview("approve")],
+      },
+      { files: { "crates/core/Cargo.toml": '[package]\nname = "core"\n' } },
+    );
+    try {
+      const created = await h.runner.submit({ description: "Add an add() helper", kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.result?.approved, true);
+      assert.match(rejection?.message ?? "", /`unit_tests\.commands\[0\]` names `Cargo\.toml`, which is not there when the command runs from the root of your working directory/);
+      assert.match(again?.message ?? "", /If the command is right as it is, submit it again unchanged/);
+      assert.deepEqual(h.commands.map((entry) => entry.command), ["cargo test --manifest-path crates/core/Cargo.toml", "cargo test --manifest-path Cargo.toml"], "only what the authors submitted in the end ran");
+      assert.equal(task.stages[0]!.rounds[0]!.author!.unitTests?.fixAttempts, 0);
     } finally {
       h.cleanup();
     }
@@ -680,6 +728,40 @@ describe("isolation between tasks on one repository", () => {
       h.cleanup();
     }
   });
+
+  test("a worktree a process still holds does not fail the finished task: a warning says the folder stays", { skip: process.platform !== "win32" && "only Windows keeps a folder in use" }, async () => {
+    let holder: ChildProcess | undefined;
+    const h = createHarness({
+      coder: [
+        steps(
+          writeFile("hello.js", "export const hello = () => 'hi';\n"),
+          (spec) => {
+            // A process working in the coder's worktree (its current folder): not a program from inside it, so the hub leaves it alone.
+            holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { cwd: spec.workingDirectory, stdio: "ignore", windowsHide: true });
+          },
+          submitWork("Add hello()"),
+        ),
+      ],
+      "code-reviewer": [submitReview("approve")],
+    });
+    try {
+      const created = await h.runner.submit({ description: "Add a hello function", kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed");
+      assert.equal(task.result?.approved, true);
+      const warnings = (await h.store.readEvents(task.id)).filter((event) => event.type === "warning").map((event) => event.text);
+      assert.ok(warnings.some((text) => /^Could not remove the agents' worktrees \(.+\): a process still holds files in them\. The work is on the task branch/.test(text)), warnings.join("\n"));
+      assert.equal(task.agents?.find((agent) => agent.role === "coder")?.workspaceRemoved, false);
+    } finally {
+      if (holder && holder.exitCode === null) {
+        const exited = new Promise((resolve) => holder!.once("exit", resolve));
+        holder.kill();
+        await exited;
+      }
+      h.cleanup();
+    }
+  });
 });
 
 describe("repository context", () => {
@@ -692,7 +774,7 @@ describe("repository context", () => {
     const skillsDir = path.resolve("skills");
     const h = createHarness(
       {
-        coder: [steps(writeFile("f.txt", "f\n"), submitWork("f"))],
+        coder: [steps(writeFile("f.js", "export const f = 1;\n"), submitWork("f"))],
         "code-reviewer": [submitReview("approve")],
       },
       {
@@ -739,6 +821,37 @@ describe("repository context", () => {
       assert.match(reviewer!.systemPrompt, /load the `code-review` and `typescript-best-practices` skills/);
       assert.ok(reviewer!.disabledSkills.includes("coding-best-practices"));
       assert.deepEqual(task.agents?.find((agent) => agent.role === "coder")?.skills, ["coding-best-practices", "typescript-best-practices"]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("agents are asked for the best practices of the technologies the change touches, not the repository's whole stack", async () => {
+    const skillsDir = path.resolve("skills");
+    const h = createHarness(
+      {
+        coder: [steps(writeFile("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"), submitWork("Added add()"))],
+        "code-reviewer": [submitReview("approve")],
+      },
+      {
+        hubSkills: loadHubSkills(skillsDir),
+        files: { "Cargo.toml": "[workspace]\n", "src/Agent/Agent.csproj": "<Project />\n", "src/native/main.cpp": "int main() {}\n", "CMakeLists.txt": "project(x)\n", "build.ps1": "Write-Output build\n" },
+      },
+    );
+    try {
+      const created = await h.runner.submit({ description: "Add an add() helper", kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.deepEqual(task.context?.techSkills, ["dotnet-best-practices", "rust-best-practices", "cpp-best-practices", "powershell-best-practices"]);
+      const [coder] = h.driver.specsFor("coder");
+      const [reviewer] = h.driver.specsFor("code-reviewer");
+      // Nothing named a file before the coder started; the reviewer reviews a Rust-only change.
+      assert.deepEqual(task.agents?.find((agent) => agent.role === "coder")?.skills, ["coding-best-practices", "dotnet-best-practices", "rust-best-practices", "cpp-best-practices", "powershell-best-practices"]);
+      assert.deepEqual(task.agents?.find((agent) => agent.role === "code-reviewer")?.skills, ["code-review", "rust-best-practices"]);
+      assert.match(reviewer!.systemPrompt, /load the `code-review` and `rust-best-practices` skills/);
+      assert.ok(!reviewer!.disabledSkills.includes("dotnet-best-practices"), "the stack's other skills stay available");
+      assert.ok(reviewer!.disabledSkills.includes("python-best-practices"));
+      assert.ok(coder!.disabledSkills.includes("code-review"));
     } finally {
       h.cleanup();
     }
@@ -1113,6 +1226,82 @@ describe("design workflows", () => {
       await h.runner.idle();
       assert.match(rejection?.message ?? "", /is missing or empty/);
       assert.equal(h.store.tasks[0]!.result?.approved, true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("where the repository's ignore rules reach, the stage's documents are committed; the author decides on its other files", async () => {
+    let docPath = "";
+    let reminder: Error | undefined;
+    const summary = "Add the app and its pipeline\n\n| Comment | Disposition |\n| --- | --- |\n| C0 | none open |";
+    const h = createHarness(
+      {
+        designer: [
+          steps(
+            (spec, prompt) => {
+              docPath = designPathFrom(prompt);
+              // Written by a command, which the hub does not see: the stage's document goes in all the same.
+              fs.writeFileSync(path.join(spec.workingDirectory, docPath), "# Plan\nAdd a pipeline\n");
+            },
+            (spec, prompt) => writeFile(path.posix.join(path.posix.dirname(docPath), "pipeline-notes.md"), "# Notes\n")(spec, prompt),
+            submitWork("plan"),
+          ),
+        ],
+        "design-reviewer": [
+          steps((spec) => {
+            assert.equal(fs.readFileSync(path.join(spec.workingDirectory, docPath), "utf8").replace(/\r\n/g, "\n"), "# Plan\nAdd a pipeline\n", "the reviewer's checkout has the design");
+          }, submitReview("approve")),
+        ],
+        coder: [
+          async (spec, prompt) => {
+            await writeFile("src/app.js", "export const app = 1;\n")(spec, prompt);
+            await writeFile(".pipelines/jobs.yml", "jobs: []\n")(spec, prompt);
+            await writeFile(".env", "TOKEN=local\n")(spec, prompt);
+            // Output a command writes (not a file tool) is not the author's to decide on.
+            fs.mkdirSync(path.join(spec.workingDirectory, "out"), { recursive: true });
+            fs.writeFileSync(path.join(spec.workingDirectory, "out", "build.log"), "ok\n");
+            try {
+              await submitWork(summary)(spec, prompt);
+            } catch (error) {
+              reminder = error as Error;
+            }
+            // The pipeline belongs in the change; the .env file stays on this machine.
+            git(spec.workingDirectory, "add", "-f", "--", ".pipelines/jobs.yml");
+            await submitWork(summary)(spec, prompt);
+          },
+        ],
+        "code-reviewer": [
+          steps((spec) => {
+            assert.ok(fs.existsSync(path.join(spec.workingDirectory, ".pipelines", "jobs.yml")), "the reviewer's checkout has the pipeline");
+            assert.ok(!fs.existsSync(path.join(spec.workingDirectory, ".env")), "local files stay out");
+            assert.ok(!fs.existsSync(path.join(spec.workingDirectory, "out", "build.log")), "build output stays out");
+          }, submitReview("approve")),
+        ],
+      },
+      // Like a repository that ignores every top-level folder but src/, and local settings.
+      { files: { ".gitignore": "/*/\n!src/\n.env\n" } },
+    );
+    try {
+      const created = await h.runner.submit({ description: "Plan and build", kind: "design-coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed");
+      assert.equal(task.result?.approved, true);
+      const notes = path.posix.join(path.posix.dirname(docPath), "pipeline-notes.md");
+      const committed = git(h.repoPath, "ls-tree", "-r", "--name-only", task.branch!).split(/\r?\n/);
+      for (const file of [docPath, notes, ".pipelines/jobs.yml", "src/app.js"]) assert.ok(committed.includes(file), `${file} is on the task branch`);
+      assert.ok(!committed.includes(".env") && !committed.some((file) => file.startsWith("out/")));
+      assert.match(reminder?.message ?? "", /the repository's ignore rules exclude 2 files you wrote, so they would be left out of your commit .*: `\.pipelines\/jobs\.yml`, `\.env`\. Stage the ones that belong in the change with `git add -f -- <path>`/);
+      const [design, coding] = task.stages;
+      assert.deepEqual(design!.rounds[0]!.author!.ignoredFiles, [docPath, notes]);
+      assert.equal(coding!.rounds[0]!.author!.ignoredFiles, undefined, "the coder staged its pipeline itself");
+      const warnings = (await h.store.readEvents(task.id)).filter((event) => event.type === "warning").map((event) => event.text);
+      assert.ok(warnings.some((text) => text.startsWith("The repository's ignore rules exclude 2 documents the designer wrote; committed them anyway")), warnings.join("\n"));
+      assert.ok(warnings.some((text) => text.startsWith("Left out of the commit, as the repository's ignore rules exclude it: .env, written by the coder.")), warnings.join("\n"));
+      assert.match(h.driver.prompts["design-reviewer"]![0]!, /The repository's ignore rules exclude 2 files the author wrote \(`[^`]+\.md`, `[^`]+pipeline-notes\.md`\); the hub committed them so that you review the whole change/);
+      // The round's commit message carries the author's summary, so a reviewer's request about it can be answered.
+      assert.match(git(h.repoPath, "log", "-1", "--format=%B", task.branch!), /\| C0 \| none open \|\n\nAuthor agent: Coder/);
     } finally {
       h.cleanup();
     }

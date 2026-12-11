@@ -43,6 +43,7 @@ const GIT_OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", 
 const REVIEWER_GIT_ALLOWED = new Set([
   "diff", "log", "show", "status", "blame", "grep", "ls-files", "ls-tree", "rev-parse", "rev-list", "cat-file",
   "shortlog", "describe", "merge-base", "name-rev", "whatchanged", "help", "version", "--version", "range-diff",
+  "check-ignore",
 ]);
 
 export function createPermissionPolicy(options: PolicyOptions): (request: PermissionRequestLike) => PolicyDecision {
@@ -130,20 +131,8 @@ function evaluateShell(request: PermissionRequestLike, options: PolicyOptions): 
   }
 
   if (options.readOnly) {
-    if (request.hasWriteFileRedirection) {
-      return reject("Read-only reviewer: commands that write files (output redirection) are not allowed.");
-    }
-    const runtimeReadOnly = new Set(
-      (request.commands ?? []).filter((command) => command.readOnly).map((command) => executableName(command.identifier)),
-    );
-    for (const segment of segments) {
-      const executable = segmentExecutable(segment);
-      if (!executable || executable === "git") continue;
-      if (READ_ONLY_EXECUTABLES.has(executable) || runtimeReadOnly.has(executable)) continue;
-      return reject(
-        `Read-only reviewer: '${executable}' may have side effects. Inspect code with read-only tools (view/grep/glob, git diff/log/show) and rely on the author's reported validation.`,
-      );
-    }
+    const problem = readingProblem(request, REVIEWER_READING);
+    if (problem) return reject(problem);
   }
   return APPROVE;
 }
@@ -159,8 +148,97 @@ const READ_ONLY_EXECUTABLES = new Set([
   "cmp", "du", "which", "findstr", "realpath", "basename", "dirname", "uniq", "cut", "jq",
 ]);
 
+/**
+ * PowerShell's ForEach-Object (`%`, `foreach`) and Where-Object (`?`) aliases and its control-flow keywords: they run
+ * only what their blocks and conditions hold, which the hub follows and judges on its own. Elsewhere these words mean
+ * something else (`?` is a glob in sh; `if` and `while` run the command after them), so they count only in PowerShell.
+ */
+const POWERSHELL_READ_ONLY = new Set([
+  "%", "?", "foreach-object", "foreach", "if", "elseif", "else", "for", "while", "do", "until", "switch", "try", "catch",
+  "finally", "break", "continue",
+]);
+
+/** Programs and scripts a reviewer may not run: their rejection says so, and how to do without. */
+const SCRIPT_RUNNERS = new Set(["python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "php", "pwsh", "powershell", "bash", "sh", "cmd", "wsl", "npx", "tsx", "ts-node", "."]);
+const SCRIPT_FILE = /\.(ps1|psm1|py|js|mjs|cjs|ts|sh|bash|cmd|bat|rb|pl)$/i;
+
 function executableName(token: string): string {
   return (token.replace(/^["']|["']$/g, "").split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.exe$/, "");
+}
+
+interface ReadingRules {
+  /** A chat: the runtime's "not read-only" for a command wins over the hub's list, and git calls the hub cannot see count. */
+  runtimeVerdicts: boolean;
+  /** Git may read another repository (`-C`, `--git-dir`, `--work-tree`): a reviewer may; a chat asks, as for any read outside its workspace. */
+  otherRepositories: boolean;
+}
+
+const REVIEWER_READING: ReadingRules = { runtimeVerdicts: false, otherRepositories: true };
+const CHAT_READING: ReadingRules = { runtimeVerdicts: true, otherRepositories: false };
+
+const WRITES_FILES = "Read-only reviewer: commands that write files (output redirection) are not allowed.";
+
+/**
+ * Why a command line may do more than read, or null when every command in it only reads: the commands at each
+ * statement and pipeline position and those its blocks, subexpressions, conditions and wrappers run, judged by name
+ * (a statement that only outputs or assigns a value runs none). Output redirected to a file, .NET methods that may
+ * change something and reading tools' options that write or run programs count too. A line the hub cannot follow to
+ * its end does not count as reading. The message names what was refused, for a read-only reviewer.
+ */
+function readingProblem(request: PermissionRequestLike, rules: ReadingRules): string | null {
+  if (request.hasWriteFileRedirection) return WRITES_FILES;
+  // The runtime parses every command, nested ones (`$(…)`) too. Git is judged here, and a whole line the runtime could
+  // not parse (reported as one command) says nothing.
+  const runtime = runtimeCommands(request).filter((command) => !isGitIdentifier(command.identifier));
+  const refused = rules.runtimeVerdicts ? runtime.find((command) => !command.readOnly) : undefined;
+  if (refused) return `Read-only reviewer: '${refused.identifier}' may have side effects.`;
+  const runtimeReadOnly = new Set(runtime.filter((command) => command.readOnly).map((command) => executableName(command.identifier)));
+  const { list: segments, shells, read, parts, complete } = allSegments(request);
+  if (!complete) {
+    return "Read-only reviewer: the hub could not follow this command line to its end (it is very long, nests deeply, or leaves a quote, block or here-string open). Split it into simpler commands.";
+  }
+  if (rules.runtimeVerdicts && gitCallsHidden(request, read)) return "Read-only reviewer: the line runs git inside another command.";
+  if (parts.some(redirectsToFile)) return WRITES_FILES;
+  for (const part of parts) {
+    const method = calledMethod(part);
+    if (method) {
+      return `Read-only reviewer: the .NET method '${method}' may change something; only methods that compute a value can run (such as .Split(), .Replace() or [IO.Path]::GetFileName()).`;
+    }
+  }
+  for (const [index, segment] of segments.entries()) {
+    const shell = shells[index]!;
+    const start = shell === "powershell" ? powershellStart(segment) : null;
+    if (start?.kind === "assigns") {
+      return `Read-only reviewer: assigning to '${start.target}' may change files or what later commands do. Assign to a plain variable ($x = …) instead.`;
+    }
+    const gitCommand = parseGitCommand(segment);
+    if (gitCommand) {
+      const problem = reviewerGitProblem(gitCommand);
+      if (problem) return problem;
+      if (gitRunsProgramOrWrites(segment, gitCommand) || (!rules.otherRepositories && gitLeavesRepository(segment, gitCommand))) {
+        return `Read-only reviewer: 'git ${gitCommand.subcommand}' with that option can write a file, run a program or read another repository; run it without the option.`;
+      }
+      continue;
+    }
+    if (start?.kind === "value") continue;
+    const executable = segmentExecutable(segment, shell);
+    if (!executable || executable === "git") continue;
+    if (!readsOnly(executable, shell) && !runtimeReadOnly.has(executable)) {
+      return SCRIPT_RUNNERS.has(executable) || SCRIPT_FILE.test(executable)
+        ? `Read-only reviewer: '${executable}' runs a program or script, which may change files. Read the code instead (view/grep/glob, git diff/log/show) and ask the author for any output you need.`
+        : `Read-only reviewer: '${executable}' may have side effects. Inspect code with read-only tools (view/grep/glob, git diff/log/show) and rely on the author's reported validation.`;
+    }
+    if (readingToolEscapes(segment)) {
+      return ["%", "foreach-object", "foreach"].includes(executable)
+        ? `Read-only reviewer: '${executable}' given a member name calls that method on each object, which may change something. Use a script block that only reads, such as ${executable} { $_.FullName }.`
+        : `Read-only reviewer: '${executable}' with that option writes files or runs a program.`;
+    }
+  }
+  return null;
+}
+
+function readsOnly(executable: string, shell: Shell): boolean {
+  return READ_ONLY_EXECUTABLES.has(executable) || (shell === "powershell" && POWERSHELL_READ_ONLY.has(executable));
 }
 
 /** A PowerShell variable as an assignment's target: `$out`, `$env:X`, `${name}`, with optional casts (`[string]$out`). */
@@ -182,9 +260,69 @@ function commandTokens(segment: string): string[] {
   }
 }
 
-function segmentExecutable(segment: string): string | null {
+function segmentExecutable(segment: string, shell: Shell = AGENT_SHELL): string | null {
+  if (shell === "powershell") {
+    const start = powershellStart(segment);
+    // A statement that only outputs or assigns a value runs no command at its start; one that assigns elsewhere is judged by its target.
+    if (start.kind === "value") return null;
+    if (start.kind === "assigns") return start.target.toLowerCase();
+  }
   const tokens = commandTokens(segment).filter((token) => token !== "&" && !/^\w+=/.test(token));
   return tokens[0] ? executableName(tokens[0]) : null;
+}
+
+/** `$x = `, `[string]$x += `, `${name} = `, `$env:PATH = `: an assignment at the start of a PowerShell statement. */
+const POWERSHELL_ASSIGNMENT = /^(?:\[[^\]]*\]\s*)*\$(?:\{(?<braced>[^}]*)\}|(?<name>[\w:]+))\s*(?:[+\-*/%]|\?\?)?=(?!=)\s*/;
+/** Scopes of a variable; any other qualifier is a drive: `$env:`, `$alias:`, `$function:`. */
+const VARIABLE_SCOPES = new Set(["global", "local", "script", "private"]);
+/** What starts a value in PowerShell: a string, variable, `@(…)`, `(…)`, `[type]`, a block or its end, an operator, a number. */
+const POWERSHELL_VALUE = /^(?:['"\u2018-\u201E$@()[\]{},!+-]|(?:0x[\da-f]+|\d[\d.]*(?:e[+-]?\d+)?|\.\d+)(?:kb|mb|gb|tb|pb)?(?!\w))/i;
+
+type PowerShellStart = { kind: "command" } | { kind: "value" } | { kind: "assigns"; target: string };
+
+/**
+ * How a PowerShell statement starts, after any assignments to plain variables (`$x = 'abc'`): with a command - a name,
+ * a path, `&` or `.` calling one - or with a value it outputs or assigns: a string, number, variable, `(…)`, `@(…)`,
+ * `[type]`, a script block or the brace that ends one. The commands a value holds (in its blocks and strings) are
+ * followed on their own. Assigning to anything but a plain variable changes what later commands do or a file
+ * (`$env:GIT_EXTERNAL_DIFF = …`, `${function:gci} = …`, `(Get-Item x).IsReadOnly = $false`), and so does assigning
+ * `$PSDefaultParameterValues`, the parameters every later command runs with: `assigns` names its target.
+ */
+function powershellStart(segment: string): PowerShellStart {
+  let rest = segment.trim();
+  for (let match = POWERSHELL_ASSIGNMENT.exec(rest); match; match = POWERSHELL_ASSIGNMENT.exec(rest)) {
+    const target = match.groups!.braced ?? match.groups!.name!;
+    const colon = target.indexOf(":");
+    const qualifier = colon < 0 ? "" : target.slice(0, colon).toLowerCase();
+    // A drive's item, or the default parameters every later command runs with (`'ForEach-Object:MemberName' = …`).
+    if ((qualifier && !VARIABLE_SCOPES.has(qualifier)) || /^PSDefaultParameterValues$/i.test(target.slice(colon + 1))) {
+      return { kind: "assigns", target: `$${match.groups!.braced !== undefined ? `{${target}}` : target}` };
+    }
+    rest = rest.slice(match[0].length);
+  }
+  // `& { … }` and `. { … }` run a block, which is followed; `& tool` and `. script` run what they name.
+  if (/^[&.]\s*\{/.test(rest)) return { kind: "value" };
+  if (!rest || !POWERSHELL_VALUE.test(rest)) return rest ? { kind: "command" } : { kind: "value" };
+  // Only a variable, a parenthesized expression or a static member can be assigned to; after a string or a number an
+  // `=` makes a hashtable entry (`@{ 'Name' = 'x' }`).
+  const assignment = /^[$([]/.test(rest) ? topLevelAssignment(rest) : -1;
+  return assignment < 0 ? { kind: "value" } : { kind: "assigns", target: rest.slice(0, assignment).replace(/(?:[+\-*/%]|\?\?)$/, "").trim() };
+}
+
+/** Where an `=` outside quotes and brackets assigns in a PowerShell statement (PowerShell compares with -eq), or -1. */
+function topLevelAssignment(text: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!;
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (char === "(" || char === "{" || char === "[") depth++;
+    else if (char === ")" || char === "}" || char === "]") depth = Math.max(0, depth - 1);
+    else if (char === "=" && depth === 0 && text[i + 1] !== "=" && !/[=!<>]/.test(text[i - 1] ?? "")) return i;
+  }
+  return -1;
 }
 
 export interface GitCommand {
@@ -423,30 +561,10 @@ function chatPermission(request: ChatPermissionRequest, context: ChatPolicyConte
 /**
  * Whether every part of a shell command only reads. Stricter than the read-only reviewers' rule: when the runtime
  * says a command is not read-only, that wins over the hub's list of reading tools (`rg --pre <program>` runs a
- * program), and git options that write files, run programs or switch to another repository do not count as reading.
+ * program), and git options that switch to another repository do not count as reading.
  */
 export function isReadOnlyCommand(request: PermissionRequestLike): boolean {
-  if (request.hasWriteFileRedirection) return false;
-  // The runtime parses every command, nested ones (`$(…)`) too: one it says is not read-only decides. Git is judged
-  // here, and a whole line the runtime could not parse (reported as one command) says nothing.
-  const runtime = runtimeCommands(request).filter((command) => !isGitIdentifier(command.identifier));
-  if (runtime.some((command) => !command.readOnly)) return false;
-  const runtimeReadOnly = new Set(runtime.map((command) => executableName(command.identifier)));
-  const { list: segments, read, parts, complete } = allSegments(request);
-  // A line the hub could not follow, a git call it cannot see or a .NET method call cannot be judged.
-  if (!complete || gitCallsHidden(request, read) || parts.some(callsMethod)) return false;
-  for (const segment of segments) {
-    const gitCommand = parseGitCommand(segment);
-    if (gitCommand) {
-      if (reviewerGitProblem(gitCommand) || gitEscapesReading(segment, gitCommand)) return false;
-      continue;
-    }
-    const executable = segmentExecutable(segment);
-    if (!executable || executable === "git") continue;
-    if (!READ_ONLY_EXECUTABLES.has(executable) && !runtimeReadOnly.has(executable)) return false;
-    if (readingToolEscapes(segment)) return false;
-  }
-  return true;
+  return readingProblem(request, CHAT_READING) === null;
 }
 
 /** The commands the runtime parsed out of the line, without a whole line it reported as one command. */
@@ -470,6 +588,8 @@ const MAX_RUNNER_COMMANDS = 16;
 interface Segments {
   /** The line's commands, and the commands run inside them, as either reading found them. */
   list: string[];
+  /** The shell that reads each of `list`. */
+  shells: Shell[];
   /** The commands as the shell reading found them: what the hub counts against the runtime's commands. */
   read: string[];
   /** Every part followed, expressions too. */
@@ -482,9 +602,10 @@ const followedLines = new WeakMap<PermissionRequestLike, Segments>();
 
 /**
  * The parts of a command line and the commands run inside them: in blocks ({@link innerParts}), by shell wrappers
- * ({@link wrappedCommand}) and by programs that run their arguments ({@link runnerArguments}). Inner parts that start
- * like expressions (`$_.Length -gt 0`, a number, a string, `[int]`, a hashtable entry `Name = 'Size'`) are followed
- * but are not commands themselves. Kept per request: the chat policy asks twice.
+ * ({@link wrappedCommand}), by programs that run their arguments ({@link runnerArguments}) and by PowerShell's
+ * `foreach ($x in <pipeline>)`. Inner parts that start like expressions (`$_.Length -gt 0`, a number, a string,
+ * `[int]`, a hashtable entry `Name = 'Size'`) are followed but are not commands themselves. Kept per request: the chat
+ * policy asks twice.
  */
 function allSegments(request: PermissionRequestLike): Segments {
   let segments = followedLines.get(request);
@@ -492,11 +613,15 @@ function allSegments(request: PermissionRequestLike): Segments {
   return segments;
 }
 
+/** The pipeline a PowerShell `foreach ($item in <pipeline>)` loops over: it runs, like a command in parentheses. */
+const FOREACH_IN = /^\$(?:\{[^}]*\}|[\w:]+)\s+in\s+([\s\S]+)$/i;
+
 function followSegments(request: PermissionRequestLike): Segments {
   const list: string[] = [];
+  const shells: Shell[] = [];
   const read: string[] = [];
   const parts: string[] = [];
-  const incomplete = { list, read, parts, complete: false };
+  const incomplete = { list, shells, read, parts, complete: false };
   const sources = shellSources(request);
   if (!sources.balanced || sources.plain.some((text) => text.length > MAX_LINE_LENGTH)) return incomplete;
   const queue: Array<{ text: string; shell: Shell; nested: boolean; argument: boolean; plain: boolean }> = [];
@@ -509,28 +634,39 @@ function followSegments(request: PermissionRequestLike): Segments {
   const readStatements = sources.read.flatMap(statements);
   const seen = new Set(readStatements);
   for (const text of readStatements) if (!add(text, AGENT_SHELL, false, false, false)) return incomplete;
-  for (const text of sources.plain.flatMap(statements)) if (!seen.has(text) && !add(text, AGENT_SHELL, false, false, true)) return incomplete;
+  for (const text of sources.plain.flatMap(plainStatements)) if (!seen.has(text) && !add(text, AGENT_SHELL, false, false, true)) return incomplete;
   for (let next = 0; next < queue.length; next++) {
     const { text, shell, nested, argument, plain } = queue[next]!;
     parts.push(text);
     if (!nested || isCommandLike(text, shell)) {
       list.push(text);
+      shells.push(shell);
       if (!plain) read.push(text);
+    }
+    if (shell === "powershell" && !argument) {
+      for (const piece of afterBlocks(text)) if (!add(piece, shell, nested, false, plain)) return incomplete;
     }
     // A wrapper's blocks are part of the command it runs, and a runner's blocks are followed once, from the runner.
     const wrapped = wrappedCommand(text);
     if (wrapped && !wrapped.balanced) return incomplete;
+    const partShell = wrapped?.shell ?? shell;
     for (const part of (wrapped ? [wrapped.text] : argument ? [] : innerParts(text)).flatMap(statements)) {
-      if (!add(part, wrapped?.shell ?? shell, true, false, plain)) return incomplete;
+      if (!add(part, partShell, true, false, plain)) return incomplete;
+      const collection = partShell === "powershell" ? FOREACH_IN.exec(part)?.[1] : undefined;
+      if (collection && !add(collection.trim(), partShell, true, false, plain)) return incomplete;
     }
     for (const run of wrapped || argument ? [] : runnerArguments(text)) {
       if (!add(run, shell, true, true, plain)) return incomplete;
     }
   }
-  return { list, read, parts, complete: true };
+  return { list, shells, read, parts, complete: true };
 }
 
 function isCommandLike(part: string, shell: Shell): boolean {
+  if (shell === "powershell") {
+    const start = powershellStart(part);
+    if (start.kind !== "command") return start.kind === "assigns";
+  }
   // `& $tool …` and `. $script` run what they name; `& { … }` runs the block, which is followed.
   const call = /^(?:&|\.\s)\s*(\S)/.exec(part);
   if (call) return call[1] !== "{";
@@ -545,6 +681,69 @@ function statements(text: string): string[] {
   return splitCommandText(text)
     .flatMap(splitAtAmpersands)
     .filter((statement) => !statement.startsWith("#"));
+}
+
+/** What may follow a PowerShell compound statement's block and still belong to that statement. */
+const BLOCK_CONTINUATION = /^(else|elseif|catch|finally|while|until)\b/i;
+
+/**
+ * The statements PowerShell starts after a compound statement's block, or a do loop's condition, without any
+ * separator: `if ($x) { … } Remove-Item y` and `do { … } while ($x) Remove-Item y` run Remove-Item. One pass; each
+ * piece runs to the next such statement. They are judged in addition to the statement itself (after a command's
+ * script block the text is more arguments, judged then as a statement too: only ever more strictly).
+ */
+function afterBlocks(statement: string): string[] {
+  const starts: number[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  let loopCondition = false;
+  for (let i = 0; i < statement.length; i++) {
+    const char = statement[i]!;
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (char === "(" || char === "{" || char === "[") depth++;
+    else if (char === ")" || char === "}" || char === "]") {
+      depth = Math.max(0, depth - 1);
+      if (depth > 0 || (char !== "}" && !(char === ")" && loopCondition))) continue;
+      loopCondition = false;
+      const rest = statement.slice(i + 1).trimStart();
+      if (!rest || rest.startsWith("#")) continue;
+      if (BLOCK_CONTINUATION.test(rest)) loopCondition = char === "}" && /^(while|until)\b/i.test(rest);
+      else starts.push(i + 1);
+    }
+  }
+  return starts.map((start, index) => statement.slice(start, starts[index + 1] ?? statement.length).trim()).filter(Boolean);
+}
+
+/** The statements of a line read as plain text; in PowerShell a backtick ending a line continues the statement. */
+function plainStatements(text: string): string[] {
+  return statements(AGENT_SHELL === "powershell" ? joinLineContinuations(text) : text);
+}
+
+/**
+ * PowerShell line continuations (a backtick ending a line, outside quotes) joined, as PowerShell reads them: the next
+ * line's first word is an argument, not a command. Quotes are taken as plainly as {@link splitCommandText} takes them.
+ */
+function joinLineContinuations(text: string): string {
+  let out = "";
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!;
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === "`") {
+      const lineBreak = text[i + 1] === "\n" ? 1 : text[i + 1] === "\r" && text[i + 2] === "\n" ? 2 : 0;
+      if (lineBreak) {
+        out += " ";
+        i += lineBreak;
+        continue;
+      }
+    }
+    out += char;
+  }
+  return out;
 }
 
 /**
@@ -948,21 +1147,35 @@ const READ_ONLY_METHODS = new Set([
   "getdirectoryname", "getfullpath", "getrelativepath", "ismatch", "match", "matches", "escape", "parse", "tryparse",
   "round", "floor", "ceiling", "abs", "max", "min", "exists", "isnullorempty", "isnullorwhitespace", "adddays",
   "addhours", "addminutes", "addseconds", "addmilliseconds", "addmonths", "addyears", "addticks", "subtract",
-  "getenvironmentvariable", "getfolderpath",
+  "getenvironmentvariable", "getfolderpath", "tochararray", "toarray", "getstring", "getbytes",
 ]);
 
 /**
- * Whether a part calls a .NET method outside quotes that may change something: `(Get-Item x).Delete()`,
+ * The .NET method a part calls outside quotes that may change something, or null: `(Get-Item x).Delete()`,
  * `[IO.File]::WriteAllText(…)`, a method named by a string or variable (`.'Delete'()`), or `ForEach`/`Where` given a
  * method name instead of a block (`.ForEach('Delete', $true)`).
  */
-function callsMethod(part: string): boolean {
+function calledMethod(part: string): string | null {
   const code = codeOutsideQuotes(part);
   for (const match of code.matchAll(/(?:::|(?<=\S)\.)([A-Za-z_]\w*|''|""|\$\w+|\([^()]{0,200}\))\(/g)) {
     const name = match[1]!.toLowerCase();
     const after = match.index! + match[0].length;
     const block = /^\s*\{/.test(code.slice(after, after + 64));
-    if (name === "foreach" || name === "where" ? !block : !READ_ONLY_METHODS.has(name)) return true;
+    if (name === "foreach" || name === "where" ? !block : !READ_ONLY_METHODS.has(name)) return match[1]!;
+  }
+  return null;
+}
+
+/**
+ * Output redirected to a file: `>`, `>>`, `2>`, `*>` outside quotes, except to `$null` (or /dev/null, NUL) and except a
+ * stream merged into another (`2>&1`). PowerShell compares with -gt, so `>` always redirects.
+ */
+function redirectsToFile(part: string): boolean {
+  const code = codeOutsideQuotes(part);
+  for (let at = code.indexOf(">"); at >= 0; at = code.indexOf(">", at + 1)) {
+    if (code[at - 1] === ">") continue;
+    const target = code.slice(code[at + 1] === ">" ? at + 2 : at + 1).trimStart();
+    if (target && !target.startsWith("&") && !/^(\$null|\/dev\/null|nul)(?![\w:.\\/-])/i.test(target)) return true;
   }
   return false;
 }
@@ -1028,7 +1241,10 @@ function innerParts(segment: string): string[] {
   return parts;
 }
 
-/** Reading tools whose options write files or run programs: `rg --pre`, `sort -o`, `tree -o`, `uniq <in> <out>`. */
+/**
+ * Reading tools whose options write files or run programs: `rg --pre`, `sort -o`, `tree -o`, `uniq <in> <out>`, and
+ * ForEach-Object given a member name instead of a block.
+ */
 function readingToolEscapes(segment: string): boolean {
   const tokens = commandTokens(segment).filter((token) => token !== "&" && !/^\w+=/.test(token));
   const args = tokens.slice(1);
@@ -1041,22 +1257,72 @@ function readingToolEscapes(segment: string): boolean {
       return args.includes("-o");
     case "uniq":
       return args.filter((arg) => !arg.startsWith("-")).length > 1;
+    case "%":
+    case "foreach-object":
+    case "foreach":
+      return forEachCallsMember(segment);
     default:
       return false;
   }
 }
 
 /**
- * Options that make a reading git command write a file (`--output`), run a program (`grep -O`/`--open-files-in-pager`,
- * also abbreviated or bundled; `-c core.pager=…`) or work on another repository (`-C`, `--git-dir`).
+ * ForEach-Object given a member name - `% Delete`, `-MemberName Delete`, `% $name` - calls that method on each object.
+ * Its blocks (and the `foreach (…)` keyword's condition) are followed on their own; only switches, numbers and the
+ * values of -InputObject, -ThrottleLimit and -TimeoutSeconds may remain.
  */
-function gitEscapesReading(segment: string, { subcommand, args }: GitCommand): boolean {
-  const tokens = commandTokens(segment);
-  const gitIndex = tokens.findIndex(isGitIdentifier);
-  const globals = tokens.slice(gitIndex + 1, tokens.length - args.length - 1);
-  if (globals.some((option) => /^(-c|-C|--config-env|--exec-path|--git-dir|--work-tree|--namespace)(=|$)/.test(option))) return true;
+function forEachCallsMember(segment: string): boolean {
+  const args = commandTokens(withoutGroups(segment)).filter((token) => token !== "&").slice(1);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.startsWith("-") || /^-(m|ar)/i.test(arg)) return true;
+    if (/^-(in|th|ti)/i.test(arg) && !arg.includes(":")) i++;
+  }
+  return false;
+}
+
+/** The text without its `(…)` and `{…}` groups (quoted text is kept as it is). */
+function withoutGroups(text: string): string {
+  let out = "";
+  let depth = 0;
+  let quote: string | null = null;
+  for (const char of text) {
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (char === "(" || char === "{") {
+      if (!depth) out += " ";
+      depth++;
+      continue;
+    } else if ((char === ")" || char === "}") && depth) {
+      depth--;
+      continue;
+    }
+    if (!depth) out += char;
+  }
+  return out;
+}
+
+/**
+ * Options that make a reading git command write a file (`--output`) or run a program (`grep -O`/`--open-files-in-pager`,
+ * also abbreviated or bundled; `-c core.pager=…`, `--config-env`, `--exec-path`).
+ */
+function gitRunsProgramOrWrites(segment: string, { subcommand, args }: GitCommand): boolean {
+  if (gitGlobals(segment, args).some((option) => /^(-c|--config-env|--exec-path)(=|$)/.test(option))) return true;
   if (args.some((arg) => /^--ou(t(p(u(t)?)?)?)?(=|$)/.test(arg))) return true;
   return subcommand === "grep" && args.some((arg) => /^--op/.test(arg) || /^-[^-]*O/.test(arg));
+}
+
+/** Options that point git at another repository: `-C`, `--git-dir`, `--work-tree`, `--namespace`. */
+function gitLeavesRepository(segment: string, { args }: GitCommand): boolean {
+  return gitGlobals(segment, args).some((option) => /^(-C|--git-dir|--work-tree|--namespace)(=|$)/.test(option));
+}
+
+/** The options between `git` and its subcommand. */
+function gitGlobals(segment: string, args: readonly string[]): string[] {
+  const tokens = commandTokens(segment);
+  const gitIndex = tokens.findIndex(isGitIdentifier);
+  return tokens.slice(gitIndex + 1, tokens.length - args.length - 1);
 }
 
 /** Why a command needs the user's approval even when they allowed all commands in the chat; undefined when it does not. */
@@ -1079,7 +1345,7 @@ export function chatCommandRisk(request: PermissionRequestLike): string | undefi
   }
   if (parts.some(deletesFoldersWithDotNet)) reasons.add("It deletes folders recursively.");
   // Commands the runtime found that the hub cannot see in the line cannot be judged here.
-  const visible = read.map(segmentExecutable);
+  const visible = read.map((segment) => segmentExecutable(segment));
   const hidden = runtimeCommands(request).filter((command) => !command.readOnly && !isGitIdentifier(command.identifier) && !visible.includes(executableName(command.identifier)));
   const names = [...new Set(hidden.map((command) => truncate(command.identifier, 60)))];
   if (gitCallsHidden(request, read)) names.unshift("git");
@@ -1155,7 +1421,8 @@ function shellSources(request: PermissionRequestLike): { plain: string[]; read: 
  */
 function shellSegments(request: PermissionRequestLike): string[] {
   const { plain, read } = shellSources(request);
-  return [...new Set([...read.flatMap(statements), ...plain.flatMap(statements)])];
+  const found = [...read.flatMap(statements), ...plain.flatMap(plainStatements)];
+  return [...new Set(AGENT_SHELL === "powershell" ? found.flatMap((statement) => [statement, ...afterBlocks(statement)]) : found)];
 }
 
 /**

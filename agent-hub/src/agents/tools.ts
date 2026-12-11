@@ -71,7 +71,7 @@ export const unitTestsSchema = {
     commands: {
       type: "array",
       description:
-        "The exact unit test commands you ran, one per entry and as you ran them in your shell: no install or setup steps, no chaining. They cover your change (the affected test files or projects, or the whole suite) and leave out tests that fail for reasons unrelated to it. Each must exit non-zero when a test fails (for example Invoke-Pester -CI).",
+        "The exact unit test commands you ran, one per entry, as they run from the root of your working directory - the manager runs them there, not in the folder your shell is in, so name files by their path from the root (cargo test --manifest-path crates/core/Cargo.toml): no install or setup steps, no chaining. They cover your change (the affected test files or projects, or the whole suite) and leave out tests that fail for reasons unrelated to it. Each must exit non-zero when a test fails (for example Invoke-Pester -CI).",
       items: { type: "string" },
     },
     total: { type: "integer", description: "Number of tests that ran." },

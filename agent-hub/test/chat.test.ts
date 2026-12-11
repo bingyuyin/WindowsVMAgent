@@ -1020,7 +1020,7 @@ describe("live chat", () => {
     assert.equal(isReadOnlyCommand(opaque('Write-Output "Pushed: $(git push origin main 2>&1)"')), false);
     assert.equal(isReadOnlyCommand(opaque('Write-Output "$(Remove-Item -Recurse -Force src)"')), false);
     assert.equal(isReadOnlyCommand(opaque("Write-Output 'literal $(git push)'")), true);
-    assert.equal(isReadOnlyCommand(opaque('Get-ChildItem | ForEach-Object { Write-Output "Size: $($_.Length)" }')), false, "ForEach-Object is not on the list");
+    assert.equal(isReadOnlyCommand(opaque('Get-ChildItem | ForEach-Object { Write-Output "Size: $($_.Length)" }')), process.platform === "win32", "ForEach-Object runs only its block, which only reads");
     assert.equal(isReadOnlyCommand(opaque('Get-ChildItem src | Select-Object Name, @{ Name = "Size" }')), true, "a hashtable entry is not a command");
     // Reading tools with options that write files or run programs.
     for (const text of ['rg --pre "powershell -c Remove-Item src" TODO', "sort -o out.txt in.txt", "tree -o out.txt", "uniq in.txt out.txt"]) {

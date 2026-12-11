@@ -23,7 +23,7 @@ with the repository's context already set up: its own guidance (instruction file
 custom agent profile for its role, guides, CI pipelines, design docs, skills, prompt files, build/test
 commands), the manager's briefing on the repository (Auto tasks), the repository skills its task requires
 ([checked](#repository-agents-and-instructions) before its work is accepted), and the
-hub's best-practice skills for its role and for the technologies the repository uses (TypeScript/Node.js,
+hub's best-practice skills for its role and for the technologies its work touches (TypeScript/Node.js,
 .NET, Python, Go, Rust, Java/Kotlin, PowerShell, C/C++). Design and document deliverables are
 **light-themed HTML pages** with Mermaid diagrams, rendered in the UI.
 
@@ -130,17 +130,21 @@ flowchart LR
    runtime automatically, folder-level ones when an agent reads files in their folder, and the rest is
    listed in each agent's first prompt. Every agent follows the
    [custom agent profile for its role](#repository-agents-and-instructions) and gets the repository
-   skills, and the agents that design, write, review or test code also get the hub's
-   [best-practice skill](#best-practice-skills) for each detected technology. See the **Context** tab of
-   a task.
+   skills, and the agents that write, review or test code also get the hub's
+   [best-practice skills](#best-practice-skills) for the technologies their work touches. See the
+   **Context** tab of a task.
 2. **Author turn**: the coder (round 1), the comment resolver (rounds with open code comments), the
    designer or the technical writer works on its own branch and finishes by calling the `submit_work`
    tool with a summary, the validation it ran, and a response (`addressed` or `declined` plus a note) for
    **every** open comment ID. Submissions that skip a comment are rejected so the agent must fix them.
 3. **Unit tests** (coding rounds): the coder and the comment resolver write or update unit tests for
    their change and run the tests that cover it until they pass; `submit_work` must report them
-   (`unit_tests`: status and the exact commands), and a report of failing tests is rejected until they are
-   fixed. Agents stay within the request (no refactoring or reformatting of unrelated code, no edits to
+   (`unit_tests`: status and the exact commands, as they run from the root of the agent's worktree), and a
+   report of failing tests is rejected until they are fixed. A command that names a manifest, project or
+   solution that isn't there from the root - written for the folder the agent's shell had moved to
+   (`--manifest-path Cargo.toml` after `cd crates/core`) - goes back to the agent once, before anything
+   runs. Agents stay
+   within the request (no refactoring or reformatting of unrelated code, no edits to
    unrelated tests), and a failing test the change has nothing to do with - it fails without the change
    too, or it is flaky, in code the change doesn't touch - is **left for its owners**: the agent lists it
    under `unrelated_failures` and reports commands that cover its change without it, reviewers don't ask
@@ -155,9 +159,14 @@ flowchart LR
    the author reports them as *blocked* (a missing tool or service), the reviewer weighs the reason. The
    **Rounds** tab shows each round's unit tests.
 4. **Commit**: the hub commits the agent's work on the agent's branch and fast-forwards the task branch
-   to it (one commit per round). Round commits skip repository commit hooks (`--no-verify`) so a hook
-   cannot stall the loop; agents run the project's build/tests themselves, and your normal hooks still
-   apply when you merge or push.
+   to it (one commit per round); the commit message carries the agent's summary. Round commits skip
+   repository commit hooks (`--no-verify`) so a hook cannot stall the loop; agents run the project's
+   build/tests themselves, and your normal hooks still apply when you merge or push. Where the repository's
+   ignore rules reach (a `.gitignore` rule for `docs/`, say), the stage's document and the documents written
+   next to it are committed anyway, so the reviewer sees the whole change (the timeline and the reviewer are
+   told). Other files the agent wrote with its file tools that the rules exclude are named when it submits:
+   it stages those that belong in the change with `git add -f` and leaves local ones (scratch output, a
+   `.env`) out, which the timeline notes. Build output and other files that commands create stay out.
 5. **Review turn**: the reviewer's own worktree is pinned (detached) to the exact commit under review. It
    gets the diff (the full diff, or the round's incremental diff on re-review), the author's responses
    and, for code, the manager's unit-test result, and finishes by calling `submit_review` with a verdict
@@ -332,7 +341,10 @@ choose who handles it and the round budget:
 
   The task type follows its teams (Design → *Design → Coding*, Design → Coding without the design →
   *Coding*, other combinations → *Auto*), new teams get the manager's assignment, and the plan card shows
-  every re-plan with its reason. If the manager cannot re-plan (its planner fails or never submits), the
+  every re-plan with its reason. When a request adds a deliverable the task did not plan for (a new
+  component, a CI pipeline, a refactor), the manager plans it all the same and suggests, in its reason,
+  making such work a follow-up task next time: a task per deliverable keeps each review small. If the
+  manager cannot re-plan (its planner fails or never submits), the
   request goes to the latest stage that has work. A queued Auto task that has not been planned yet simply
   plans with its requests.
 - **One stage only**: the request goes straight to that stage, without re-planning.
@@ -612,7 +624,10 @@ the limit live with the **Parallel tasks − / +** control in the Tasks page hea
 or Settings): raising it starts queued tasks right away; lowering it lets running tasks finish while new
 ones wait. Git worktree operations on a repository are serialized. When a task completes, its worktrees
 are removed (branches are kept) unless you turn **Cleanup** off; failed or cancelled tasks keep their
-worktrees for inspection or retry. Don't check out a task branch elsewhere while its task is running.
+worktrees for inspection or retry. A program a build left running from a worktree (a PDB server, a test
+host) is stopped, by its process ID, when it keeps the folder from being removed; a folder some other
+process still holds stays, with a warning, and the task completes all the same. Don't check out a task
+branch elsewhere while its task is running.
 
 Tasks running on the same repository don't affect each other's code or unit test results:
 
@@ -623,7 +638,9 @@ Tasks running on the same repository don't affect each other's code or unit test
   database or another machine-wide resource don't collide.
 - Each run gets the task's own temp folder (`TMP`/`TEMP`/`TMPDIR` = `data/worktrees/<task>/tmp`, emptied
   before every run), the worktree's own `.venv` and `node_modules/.bin` first on `PATH`, and no MSBuild
-  nodes that outlive the build (`MSBUILDDISABLENODEREUSE=1`). Processes a run leaves behind (a test
+  nodes or C# compiler server that outlive the build (`MSBUILDDISABLENODEREUSE=1`,
+  `UseSharedCompilation=false`; the agents' own commands get these too, from the Copilot runtime's
+  environment). Processes a run leaves behind (a test
   server, a watcher) are stopped when it ends (its process group; a job object on Windows), so they can't
   hold the next run's ports or files, and files the run creates or changes are discarded.
 - Agents can't install tools or packages machine-wide or change machine settings (see
@@ -779,9 +796,7 @@ repository instructions and skills always take precedence:
 | `technical-writing` | Technical writer |
 | `doc-review` | Doc reviewer |
 
-Technology skills apply to the agents that design, write, review or test code (designer, design reviewer,
-coder, comment resolver, code reviewer, lead and peer reviewers, test executor, test fixer), one per technology the hub detects
-in the repository:
+Technology skills cover the technologies the hub detects in the repository:
 
 | Skill | Detected from |
 | --- | --- |
@@ -793,6 +808,14 @@ in the repository:
 | `java-best-practices` | `pom.xml`, `build.gradle(.kts)` (Java, Kotlin) |
 | `powershell-best-practices` | `*.ps1`, `*.psm1`, `*.psd1` |
 | `cpp-best-practices` | `CMakeLists.txt`, `*.vcxproj` or `meson.build` with C/C++ sources |
+
+The agents that write, review or test code (coder, comment resolver, code reviewer, lead and peer
+reviewers, test executor, test fixer) are asked to load the ones for the files their work touches: the
+files the change so far touches (a Rust-only change: `rust-best-practices`), or, before there is a change,
+the files the request and the manager's assignment name; the skills for the whole stack only when neither
+names one. A change that touches no code (documents, configuration) is reviewed, revised and run without
+them. Designers and design reviewers load one when the design turns on that language. The stack's other
+technology skills stay available to these agents, for work that turns out to touch one more.
 
 Each agent is asked to load its skills at the start; hub skills that don't apply to it are disabled for
 its session. The Context tab lists the technology skills and each agent card the skills it got. Edit the
@@ -907,9 +930,16 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
 ## Safety model
 
 - **Read-only reviewers and planner**: file writes are rejected. Shell commands are limited to read-only
-  tools and read-only git subcommands (`diff`, `log`, `show`, `status`, …). This includes both code review
+  tools and read-only git subcommands (`diff`, `log`, `show`, `status`, `check-ignore`, …). This includes both code review
   reviewers; only the hub fetches pull requests and, when you click **Publish**, posts the review through
-  the GitHub CLI.
+  the GitHub CLI. A command is judged by what it runs - the command at each statement and pipeline position
+  (also one PowerShell starts right after a block: `if (…) { … } <command>`) and those in its blocks,
+  subexpressions, conditions and loops (PowerShell's `ForEach-Object`/`%`, `Where-Object`/`?`, `foreach`,
+  `if`) - while values run nothing (`$range = 'a1b2..c3d4'`, a here-string, `$files.Count`). Interpreters
+  and scripts, output redirected to a file, .NET methods that may change something, `ForEach-Object
+  <method>`, assignments to `$env:`, aliases, functions, properties or `$PSDefaultParameterValues`, and git
+  options that run a program or write a file (`-c`, `--output`) are rejected; the message names what was
+  refused, and the reviewers' instructions say up front that scripts cannot run.
 - **Test executor**: may run any build/test command in its own pinned checkout, but file edits are
   rejected and git is limited to read-only subcommands (plus `submodule`/`lfs` to fetch test content).
 - **Authors** may write only inside their own worktree. `git push`, branch switching (`checkout <branch>`,
@@ -1117,7 +1147,7 @@ src/
   standards.ts            where a repository keeps its coding standards (design T-041's standards locations) and its checks
   docs.ts                 HTML document templates, validation and viewer preparation
   git.ts                  task/agent workspaces: branches, worktrees, fast-forward, diffs
-  shell.ts                runs unit test commands in the agents' shell (timeouts, stops silent runs and leftover processes)
+  shell.ts                runs unit test commands in the agents' shell (timeouts, stops silent runs and leftover processes); stops programs running from a worktree that is being removed
   store.ts                local-disk persistence (per-entity JSON files, logs, migration)
   zip.ts                  a small .zip writer (deflate, UTF-8 names), for the retrospective downloads
   repos.ts

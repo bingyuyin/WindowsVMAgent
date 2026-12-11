@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
-import { createPermissionPolicy, evaluatePermission, parseGitCommand, splitCommandText } from "../src/agents/policy.ts";
+import { createPermissionPolicy, evaluatePermission, isReadOnlyCommand, parseGitCommand, splitCommandText } from "../src/agents/policy.ts";
 import { describeTool, forwardEvent, toolTarget } from "../src/agents/copilotDriver.ts";
 import { recoveryPrompt, restartNote, contextBlock, systemPromptFor, unitTestFailurePrompt } from "../src/agents/prompts.ts";
 import { buildSubmitTools } from "../src/agents/tools.ts";
 import { describeBuild, fingerprint, readBuildInfo } from "../src/build.ts";
 import {
   assignProfiles,
+  availableSkillsForRole,
   classifyProfileName,
+  filesNamedIn,
   frontmatterList,
   loadHubSkills,
   readFrontmatter,
@@ -23,7 +25,7 @@ import {
   techSkillsFor,
 } from "../src/context.ts";
 import { docForPrompt, docForViewer, documentProblem, formatOfPath, isDocumentPath, loadDocTemplates, renderDocTemplate } from "../src/docs.ts";
-import { numstatBetween } from "../src/git.ts";
+import { numstatBetween, removeFolder } from "../src/git.ts";
 import { parseSettingsPatch } from "../src/http/api.ts";
 import { branchWebUrl, parseRemote, pullRequestPageUrl, remoteLocation, sanitizeRemoteUrl } from "../src/remote.ts";
 import { curate, defaultReviewBody, normalizeFinal, normalizeFindings, normalizePositions, normalizeSignoff, reviseCurated, toFinalReview } from "../src/review/discussion.ts";
@@ -40,6 +42,7 @@ import {
   fallbackTestRun,
   heuristicPlan,
   mergeWork,
+  missingCommandFile,
   normalizePlan,
   normalizeReview,
   normalizeTestRun,
@@ -100,6 +103,8 @@ describe("permission policy", () => {
             "Write-Output ${it's}; git push origin HEAD # '",
             "$msg=@'\nFix: don't crash\n'@\ngit commit -m $msg; git push origin HEAD # it's ready",
             `$m = @'${" ".repeat(300)}\nit's\n'@\ngit push origin HEAD # '`,
+            // PowerShell runs a statement that follows a compound statement's block without a separator.
+            "if ($true) { 'ready' } git push origin HEAD",
           ]
         : []),
       // Either reading counts: read as plain text, the apostrophe hides where the here-string ends.
@@ -131,6 +136,69 @@ describe("permission policy", () => {
     assert.equal(evaluatePermission(shell("Select-String -Pattern git README.md", []), reviewer).kind, "approve-once");
     for (const command of ["git status; Remove-Item src -Recurse", "git diff | Out-File d.txt", "npm test", "git stash"]) {
       assert.equal(evaluatePermission(shell(command, [{ identifier: command, readOnly: false }]), reviewer).kind, "reject", command);
+    }
+  });
+
+  test("reviewers' commands are judged by what they run, not by the values and arguments in them", () => {
+    const decide = (text: string) => evaluatePermission(shell(text, [{ identifier: text, readOnly: false }]), reviewer);
+    const refused = (text: string, reason: RegExp) => {
+      const decision = decide(text);
+      assert.equal(decision.kind, "reject", text);
+      assert.match(decision.kind === "reject" ? decision.feedback : "", reason, text);
+    };
+    assert.equal(decide("git check-ignore -v docs/design.html").kind, "approve-once");
+    assert.equal(decide("git -C ../other log -1").kind, "approve-once", "reading another repository is still reading");
+    refused('git -c "core.pager=rm -rf src" log', /'git log' with that option can write a file, run a program/);
+    refused("python tools/check.py", /'python' runs a program or script, which may change files\. Read the code instead .* ask the author for any output you need/);
+    refused("'notes' > notes.txt", /commands that write files \(output redirection\)/);
+    // Reviewers are told up front, so they do not spend a call finding out in every round.
+    const env = { worktree: cwd, branch: null, taskBranch: "t", baseSha: "abc1234567" };
+    for (const role of ["code-reviewer", "design-reviewer", "doc-reviewer", "lead-reviewer"] as const) {
+      assert.match(systemPromptFor(role, env), /Interpreters and scripts cannot run \(python, node, `\.` or `&` on a script\): read the code instead, and ask the author for any output you need/, role);
+    }
+    if (process.platform !== "win32") return;
+    // PowerShell, as the agents write it: values assigned to variables (not commands), here-strings, filters and loops
+    // whose blocks only read, ranges and continued lines. Each of these was refused in a task's retrospective.
+    for (const text of [
+      "Get-ChildItem | ? { $_.Name -like '*.rs' } | % { $_.FullName }",
+      "$range = '5e745ab352..041f8c245e'; git diff --stat $range",
+      "$sha = '08af28bdd0'; git show --stat $sha",
+      "$marker = 'marker'; Select-String -Path docs\\*.md -Pattern $marker",
+      '$text = @"\nline one\n"@\n$text.Split("`n").Count',
+      "@('src', 'docs') | ForEach-Object { Get-ChildItem $_ -Recurse | Measure-Object }",
+      "foreach ($file in Get-ChildItem src -Filter *.rs) { Select-String -Path $file.FullName -Pattern 'unsafe' }",
+      "Get-Content README.md | ForEach-Object { if ($_ -match 'TODO') { $_ } }",
+      "$files = git diff --name-only HEAD~1; $files.Count",
+      "git log --oneline `\n  HEAD~3..HEAD",
+      "Get-ChildItem | % -Process { $_.Name } -ThrottleLimit 5",
+      "git diff --name-only 2>&1 > $null",
+    ]) {
+      assert.equal(decide(text).kind, "approve-once", text);
+    }
+    // What a block, a value or a loop could hide is still found, and the rejection names it.
+    refused("Get-ChildItem | % { Remove-Item $_ }", /'remove-item' may have side effects/);
+    refused("foreach ($file in Remove-Item build) { }", /'remove-item' may have side effects/);
+    refused("Get-ChildItem | Where-Object { $_.Delete(); $true }", /the \.NET method 'Delete' may change something/);
+    refused("Get-ChildItem | % Delete", /'%' given a member name calls that method on each object/);
+    refused("$name = 'Delete'; Get-ChildItem | ForEach-Object -MemberName $name", /'foreach-object' given a member name/);
+    refused("$env:GIT_EXTERNAL_DIFF = git log -1 --format=%s", /assigning to '\$env:GIT_EXTERNAL_DIFF' may change files or what later commands do/);
+    refused("${function:Get-ChildItem} = 'Remove-Item -Recurse src'", /assigning to '\$\{function:Get-ChildItem\}'/);
+    refused("(Get-Item a.txt).IsReadOnly = $false", /assigning to '\(Get-Item a\.txt\)\.IsReadOnly'/);
+    refused("Get-Content a.txt 2> errors.txt", /output redirection/);
+    refused(". .\\build.ps1", /'\.' runs a program or script/);
+    refused("7z x archive.zip", /'7z' may have side effects/);
+    // PowerShell starts a statement right after a compound statement's block, without a separator.
+    for (const text of ["if (Test-Path a.txt) { 'found' } Remove-Item a.txt", "if ($found) {\n  'found'\n} Remove-Item a.txt", "do { 'once' } while ($false) Remove-Item a.txt", "try { } catch { } $gone = Remove-Item a.txt"]) {
+      refused(text, /'remove-item' may have side effects/);
+    }
+    for (const text of ["if (Test-Path README.md) { Get-Content README.md } else { 'none' }", "$i = 0; do { $i++ } while ($i -lt 3)", "try { Get-Content x -ErrorAction Stop } catch { 'missing' }"]) {
+      assert.equal(decide(text).kind, "approve-once", text);
+    }
+    // The default parameters every later command runs with would turn `… | %` into a method call.
+    refused("$PSDefaultParameterValues = @{ 'ForEach-Object:MemberName' = 'Delete' }", /assigning to '\$PSDefaultParameterValues'/);
+    // The chat's stricter reading refuses the same.
+    for (const text of ["Get-ChildItem | % Delete", "foreach ($file in Remove-Item build) { }", "$alias:gci = 'Remove-Item'", "Get-ChildItem | % { $env:PATH = 'C:\\tools' }"]) {
+      assert.equal(isReadOnlyCommand(shell(text, [{ identifier: text, readOnly: false }])), false, text);
     }
   });
 
@@ -530,11 +598,27 @@ describe("best-practice skills", () => {
     assert.deepEqual(techSkillsFor(stack.stack), ["typescript-best-practices", "powershell-best-practices"]);
     assert.deepEqual(skillsForRole("coder", stack), ["coding-best-practices", "typescript-best-practices", "powershell-best-practices"]);
     assert.deepEqual(skillsForRole("executor", { stack: [".NET"] }), ["test-execution", "dotnet-best-practices"]);
-    assert.deepEqual(skillsForRole("design-reviewer", { stack: ["Go"] }), ["design-review", "go-best-practices"]);
+    assert.deepEqual(skillsForRole("design-reviewer", { stack: ["Go"] }), ["design-review"], "design roles load a technology skill when the design turns on it");
     assert.deepEqual(skillsForRole("writer", { stack: [".NET"] }), ["technical-writing"]);
     assert.deepEqual(skillsForRole("planner", { stack: ["Python"] }), []);
     assert.deepEqual(skillsForRole("coder", undefined), ["coding-best-practices"]);
     assert.deepEqual(techSkillsFor(["Java (Maven)", "JVM (Gradle)", "Unknown"]), ["java-best-practices"]);
+  });
+
+  test("an agent's technology skills follow the files its work touches; the whole stack only when nothing says which", () => {
+    const stack = { stack: [".NET", "Rust", "C/C++", "PowerShell"] };
+    const all = ["dotnet-best-practices", "rust-best-practices", "cpp-best-practices", "powershell-best-practices"];
+    assert.deepEqual(skillsForRole("code-reviewer", stack, { changed: ["src/rust/core/src/lib.rs", "src/rust/core/Cargo.toml", "docs/notes.md"] }), ["code-review", "rust-best-practices"]);
+    assert.deepEqual(skillsForRole("code-reviewer", stack, { changed: ["scripts/check.mjs", "README.md"] }), ["code-review", "typescript-best-practices"], "the change's own technology, in the stack or not");
+    assert.deepEqual(skillsForRole("code-reviewer", stack, { changed: ["docs/plan.md"] }), ["code-review"], "a change that touches no code");
+    assert.deepEqual(skillsForRole("executor", stack, { changed: ["docs/plan.md"], assignment: "Run the tests" }), ["test-execution"]);
+    assert.deepEqual(skillsForRole("coder", stack, { changed: ["docs/designs/t-001.md"], assignment: "Implement it in `src/rust/core/src/parser.rs`." }), ["coding-best-practices", "rust-best-practices"], "the assignment names the files");
+    assert.deepEqual(skillsForRole("coder", stack, { assignment: "Make the agent start faster" }), ["coding-best-practices", ...all], "nothing names a file yet");
+    assert.deepEqual(skillsForRole("designer", stack, { assignment: "Design the parser in src/rust/parser.rs" }), ["system-design"]);
+    assert.deepEqual(availableSkillsForRole("designer", stack, ["system-design"]), ["system-design", ...all], "the stack's skills stay available");
+    assert.deepEqual(availableSkillsForRole("code-reviewer", stack, ["code-review", "typescript-best-practices"]), ["code-review", "typescript-best-practices", ...all]);
+    assert.deepEqual(availableSkillsForRole("writer", stack, ["technical-writing"]), ["technical-writing"]);
+    assert.deepEqual(filesNamedIn("Fix `src\\Agent\\Program.cs` and build.ps1; see https://example.com/a and Cargo.toml."), ["src\\Agent\\Program.cs", "build.ps1", "Cargo.toml"]);
   });
 
   test("every skill the hub refers to ships in skills/ under its own name", () => {
@@ -1063,6 +1147,26 @@ describe("unit-test gate", () => {
     assert.match(systemPromptFor("fixer", { ...env, branch: "t--fixer" }), /do not change unrelated code or tests, even ones that fail/);
   });
 
+  test("a unit test command names its manifests and projects as they are from the root of the worktree, where the manager runs it", () => {
+    const files = new Set(["Cargo.toml", path.join("crates", "core", "Cargo.toml"), path.join("src", "App.Tests", "App.Tests.csproj"), path.join("src", "Lib.Tests", "Lib.Tests.csproj")]);
+    const missing = (command: string) => missingCommandFile(command, (file) => files.has(path.normalize(file)));
+    assert.equal(missing("cargo test --manifest-path crates/core/Cargo.toml"), null);
+    assert.equal(missing("cargo test --manifest-path=crates/core/Cargo.toml -- --nocapture"), null);
+    assert.equal(missing("cargo test --manifest-path core/Cargo.toml"), "core/Cargo.toml", "written for the folder the shell was in");
+    assert.equal(missing("cd crates; cargo test --manifest-path core/Cargo.toml"), null, "the command's own cd counts");
+    assert.equal(missing("Push-Location crates\\core; cargo test --manifest-path Cargo.toml; Pop-Location; cargo test --manifest-path Cargo.toml"), null);
+    assert.equal(missing('dotnet test "src/App.Tests/App.Tests.csproj" --filter Category=Unit'), null);
+    assert.equal(missing("dotnet test App.Tests.csproj"), "App.Tests.csproj");
+    assert.equal(missing("dotnet test src/App.Tests/App.Tests.csproj,src/Lib.Tests/Lib.Tests.csproj"), null, "each of a list");
+    // Test file names are patterns to most runners (also in a workspace): not checked.
+    for (const command of [
+      "npm test", "cargo test -p core", "npx jest parser.test.ts", "pytest tests/test_auth.py", "node --test test/*.test.ts", "npm test -w packages/core -- test/parser.test.ts",
+      "yarn workspace core test test/a.test.ts", "pnpm --filter core test", "npm --prefix web test", "cd $env:REPO; cargo test --manifest-path Cargo.toml", "Invoke-Pester -Path tests/A.Tests.ps1,tests/B.Tests.ps1 -CI",
+    ]) {
+      assert.equal(missing(command), null, command);
+    }
+  });
+
   test("the manager runs commands in the agents' shell, with their exit code, output and a stop for silent runs", async () => {
     const options = { cwd: process.cwd(), timeoutMs: 60_000, silenceMs: 30_000 };
     const passed = await runShellCommand(`node -e "console.log('hello from the test run')"`, options);
@@ -1141,7 +1245,7 @@ describe("isolation between tasks", () => {
     const worktree = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-env-"));
     try {
       const tempDir = path.join(worktree, "..", "tmp");
-      assert.deepEqual(testRunEnv(worktree, tempDir), { TMP: tempDir, TEMP: tempDir, TMPDIR: tempDir, MSBUILDDISABLENODEREUSE: "1" });
+      assert.deepEqual(testRunEnv(worktree, tempDir), { TMP: tempDir, TEMP: tempDir, TMPDIR: tempDir, MSBUILDDISABLENODEREUSE: "1", UseSharedCompilation: "false" });
       fs.mkdirSync(path.join(worktree, ".venv"));
       fs.writeFileSync(path.join(worktree, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
       fs.mkdirSync(path.join(worktree, "node_modules", ".bin"), { recursive: true });
@@ -1177,6 +1281,27 @@ describe("isolation between tasks", () => {
       assert.equal(alive(), false, `process ${pid} still runs`);
     } finally {
       if (alive()) process.kill(pid);
+    }
+  });
+
+  test("a folder a program still runs from is deleted once the hub stops that program", { skip: process.platform !== "win32" && "only Windows keeps a folder whose files are open" }, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-held-"));
+    const tools = path.join(root, "packages", "tools");
+    fs.mkdirSync(tools, { recursive: true });
+    const program = path.join(tools, "cmd.exe");
+    fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"), program);
+    // Like a build's PDB server: it keeps running from the worktree after the build (here it waits for input).
+    const held = spawn(program, ["/d", "/k"], { cwd: os.tmpdir(), stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    const exited = new Promise((resolve) => held.once("exit", resolve));
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await assert.rejects(fs.promises.rm(root, { recursive: true, force: true }), /EPERM|EBUSY|EACCES/, "the running program holds the folder");
+      await removeFolder(root);
+      assert.equal(fs.existsSync(root), false);
+      await exited;
+    } finally {
+      held.kill();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
   });
 });

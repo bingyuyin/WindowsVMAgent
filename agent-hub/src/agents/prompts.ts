@@ -133,9 +133,13 @@ const USER_REQUESTS_AUTHOR =
 const USER_REQUESTS_REVIEWER =
   "- Change requests the user made after the task ran (IDs U1, U2, ...) must be carried out as asked: verify each one, and accept a decline only when the request is impossible or harmful and the author explains why.";
 
+/** Reviewers only read: the hub refuses interpreters and scripts, so they know up front how to do without. */
+const READ_ONLY = "- You are strictly read-only: never create, modify or delete files and never run commands with side effects.";
+const NO_SCRIPTS = "Interpreters and scripts cannot run (python, node, `.` or `&` on a script): read the code instead, and ask the author for any output you need.";
+
 /** How coding agents finish a round: their unit tests must pass, and the manager re-runs them before the review. */
 const UNIT_TEST_GATE =
-  "Run the unit tests that cover your change and iterate until they pass, then report them in `unit_tests` (status and the exact commands): the manager re-runs those commands before the review and sends any failure back to you. Failing tests unrelated to your change are not yours to fix: list them in `unit_tests.unrelated_failures`.";
+  "Run the unit tests that cover your change and iterate until they pass, then report them in `unit_tests` (status and the exact commands, as they run from the root of your working directory): the manager re-runs those commands there before the review and sends any failure back to you. Failing tests unrelated to your change are not yours to fix: list them in `unit_tests.unrelated_failures`.";
 
 /** Coding agents change only what the request needs; failing tests it has nothing to do with belong to their owners. */
 const STAY_IN_SCOPE = [
@@ -209,7 +213,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
     case "design-reviewer":
       return [
         ...header("ROLE: DESIGN REVIEWER. Critically review the design document written by the design author."),
-        "- You are strictly read-only: never create, modify or delete files and never run commands with side effects.",
+        `${READ_ONLY} ${NO_SCRIPTS}`,
         "- Verify the design against the request and the real codebase: check that referenced files, APIs and assumptions actually exist and hold.",
         ...docReviewRules(options.docFormat),
         ...skillLines,
@@ -236,7 +240,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
     case "doc-reviewer":
       return [
         ...header("ROLE: DOCUMENTATION REVIEWER. Critically review the document written by the technical writer."),
-        "- You are strictly read-only: never create, modify or delete files and never run commands with side effects.",
+        `${READ_ONLY} ${NO_SCRIPTS}`,
         "- Verify accuracy against the repository (commands, paths, APIs, configuration, behavior), completeness for the request and its audience, structure and clarity, and that examples are correct. When the writer produced several documents, review each of them and how they fit together.",
         ...docReviewRules(options.docFormat),
         ...skillLines,
@@ -276,7 +280,7 @@ function hubSystemPrompt(role: AgentRole, env: AgentEnvironment, skills: string[
     case "code-reviewer":
       return [
         ...header("ROLE: CODE REVIEWER. Review the change like a senior engineer reviewing a pull request."),
-        "- You are strictly read-only: never create, modify or delete files and never run commands with side effects. Use file viewing/search tools and read-only git commands (git diff, git log, git show, git status).",
+        `${READ_ONLY} Use file viewing/search tools and read-only git commands (git diff, git log, git show, git status). ${NO_SCRIPTS}`,
         `- Review the complete change against the base commit (git diff ${short(env.baseSha)}..HEAD) and the request (and the approved design when one is provided).`,
         ...skillLines,
         "- Do not comment on pure formatting or style unless it violates repository conventions. Prefer a few high-signal comments over many trivial ones.",
@@ -384,7 +388,7 @@ function codeReviewSystemPrompt(role: AgentRole, env: AgentEnvironment, skillLin
     environmentBlock(role, env),
     "",
     "Rules:",
-    "- You are strictly read-only: never create, modify or delete files and never run commands with side effects. Inspect the code with view/grep/glob and read-only git commands (git diff, git log, git show, git blame).",
+    `${READ_ONLY} Inspect the code with view/grep/glob and read-only git commands (git diff, git log, git show, git blame). ${NO_SCRIPTS}`,
     `- Review the complete change (git diff ${short(env.baseSha)}..HEAD) against its purpose - the pull request's title and description and the user's focus - and the code around it: correctness and edge cases, security, error handling, concurrency, performance, API and compatibility changes, tests for the changed behavior, and maintainability. Read the surrounding code and callers before you call something a bug. Follow the repository's instructions and conventions.`,
     ...skillLines,
     "- Review the change only: no comments on code it does not touch, and none on pure formatting or style unless it breaks the repository's conventions. Prefer a few high-signal comments over many trivial ones; each must be a real, specific problem.",
@@ -735,6 +739,14 @@ export function reviewPrompt(input: ReviewPromptInput): string {
   parts.push(`${input.authorLabel} summary:`, input.submission.summary.trim() || "(none)");
   if (input.submission.validation?.trim()) parts.push("", "Validation reported by the author:", input.submission.validation.trim());
   if (input.submission.unitTests) parts.push("", unitTestsBlock(input.submission.unitTests));
+  const ignored = input.submission.ignoredFiles ?? [];
+  if (ignored.length) {
+    const one = ignored.length === 1;
+    parts.push(
+      "",
+      `The repository's ignore rules exclude ${one ? "a file" : `${ignored.length} files`} the author wrote (${ignored.slice(0, 10).map((file) => `\`${file}\``).join(", ")}${ignored.length > 10 ? ", …" : ""}); the hub committed ${one ? "it" : "them"} so that you review the whole change. Check that ${one ? "it belongs" : "they belong"} in it.`,
+    );
+  }
 
   if (input.previousComments.length && input.userRequests) {
     parts.push(
@@ -916,7 +928,9 @@ export function executionPrompt(input: ExecutionPromptInput): string {
 }
 
 export function plannerPrompt(task: Task, context: RepoContext | undefined): string {
-  const skills = context?.techSkills?.length ? ` and the technology skills ${context.techSkills.map((skill) => `\`${skill}\``).join(", ")}` : "";
+  const skills = context?.techSkills?.length
+    ? ` and the technology skills ${context.techSkills.map((skill) => `\`${skill}\``).join(", ")} for the files its work touches (the change so far, or the files your assignment for its stage names)`
+    : "";
   return [
     requestBlock(task),
     contextBlock(context, "planner"),
@@ -1027,6 +1041,7 @@ export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest
     "- `change_stage`: the existing stage whose agents revise their work for the request - the designer or the technical writer revises the document, the comment resolver changes the code, the test fixer changes the tests - and whose reviewer (or the test executor) verifies it; later stages with work then bring theirs in line. Omit it when the request only needs new stages, or dropped ones.",
     "- `instructions`: the assignment for each added stage (required) and, when it helps, for the change stage: what to do for the request, scope, acceptance criteria; for testing the exact commands to run. An assignment you give replaces the stage's current one.",
     "- `rationale`: why this fits the request, in 1-3 sentences. `briefing`: only when what the agents should know about the repository changed.",
+    "- When the request adds a deliverable the task's plan did not have (a new component, a CI pipeline, a refactor - not a change to the work it has), plan it all the same, and end the `rationale` by suggesting the user make such work a follow-up task: a task per deliverable keeps each review small.",
     ...(context?.skills.length
       ? [
           "- `skills`: when the request calls for repository skills, the ones each stage's agents must load (a stage you name replaces its current list; omit the stages that keep theirs).",

@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { stopProcessesIn } from "./shell.ts";
 import { isReviewerRole, worksDetached, type AgentRole, type IsolationMode } from "./types.ts";
 
 export class GitError extends Error {
@@ -175,8 +176,36 @@ export async function isWorktree(dir: string): Promise<boolean> {
 
 export async function removeWorktree(root: string, worktreePath: string): Promise<void> {
   await git(root, ["worktree", "remove", "--force", worktreePath], { allowFailure: true });
-  if (fs.existsSync(worktreePath)) await fsp.rm(worktreePath, { recursive: true, force: true });
+  if (fs.existsSync(worktreePath)) await removeFolder(worktreePath);
   await git(root, ["worktree", "prune"], { allowFailure: true });
+}
+
+/** What deleting a folder fails with while a process holds files in it (Windows). */
+const HELD_OPEN = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+const heldOpen = (error: unknown) => HELD_OPEN.has((error as NodeJS.ErrnoException).code ?? "");
+
+/**
+ * Deletes a folder. While a process holds files in it - a build's PDB server or a test host left running from it - the
+ * processes running from inside the folder are stopped and the deletion is tried again, waiting longer each time. (Node's
+ * own retries spend half a minute on a file that stays locked.)
+ */
+export async function removeFolder(dir: string): Promise<void> {
+  try {
+    await fsp.rm(dir, { recursive: true, force: true });
+    return;
+  } catch (error) {
+    if (!heldOpen(error)) throw error;
+  }
+  await stopProcessesIn(dir);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await fsp.rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (attempt > 3 || !heldOpen(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
 }
 
 /**
@@ -310,7 +339,13 @@ export interface AgentWorkspace {
   /** Set when leftover changes had to be moved aside while preparing the workspace. */
   readonly notice?: string;
   head(): Promise<string>;
-  commitAll(subject: string, body?: string): Promise<string | null>;
+  /** Stages every change and commits it; `force` adds files the repository's ignore rules exclude, too. */
+  commitAll(subject: string, body?: string, force?: readonly string[]): Promise<string | null>;
+  /**
+   * The files among `files` (absolute paths) that are in the worktree, untracked and excluded by the repository's ignore
+   * rules - so a commit leaves them out - as repository-relative paths. With `since`, only files changed since then.
+   */
+  ignoredFiles(files: readonly string[], since?: number): Promise<string[]>;
   readFile(relativePath: string): Promise<string | null>;
   ensureDir(relativeDir: string): Promise<void>;
   writeFile(relativePath: string, content: string): Promise<void>;
@@ -444,7 +479,7 @@ export class GitTaskWorkspace implements TaskWorkspace {
 
   private async addWorktree(dir: string, args: string[]): Promise<void> {
     await git(this.repoPath, ["worktree", "prune"], { allowFailure: true });
-    if (fs.existsSync(dir)) await fsp.rm(dir, { recursive: true, force: true });
+    if (fs.existsSync(dir)) await removeFolder(dir);
     await fsp.mkdir(path.dirname(dir), { recursive: true });
     await git(this.repoPath, ["worktree", "add", ...args]);
   }
@@ -496,7 +531,7 @@ export class GitTaskWorkspace implements TaskWorkspace {
             if (await isWorktree(dir)) await removeWorktree(this.repoPath, dir);
           }
         }
-        await fsp.rm(this.root, { recursive: true, force: true });
+        await removeFolder(this.root);
       }
       await git(this.repoPath, ["worktree", "prune"], { allowFailure: true });
     });
@@ -520,14 +555,35 @@ export class GitAgentWorkspace implements AgentWorkspace {
     return (await git(this.path, ["rev-parse", "HEAD"])).stdout.trim();
   }
 
-  async commitAll(subject: string, body?: string): Promise<string | null> {
+  async commitAll(subject: string, body?: string, force: readonly string[] = []): Promise<string | null> {
     await git(this.path, ["add", "-A"]);
+    // One missing path fails the whole `git add`.
+    const forced = force.filter((file) => fs.existsSync(path.join(this.path, file)));
+    if (forced.length) {
+      await git(this.path, ["--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: forced.join("\0") });
+    }
     const staged = await git(this.path, ["diff", "--cached", "--quiet"], { allowFailure: true });
     if (staged.code === 0) return null;
     const message = ["-m", subject];
     if (body) message.push("-m", body);
     await git(this.path, [...(await identityArgs(this.path)), "commit", "--no-verify", "-q", ...message]);
     return this.head();
+  }
+
+  async ignoredFiles(files: readonly string[], since = 0): Promise<string[]> {
+    const candidates = new Set<string>();
+    for (const file of files) {
+      if (!isInside(this.path, file)) continue;
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      // A file system may keep modification times to the 2 seconds.
+      if (!stat?.isFile() || stat.mtimeMs < since - 2000) continue;
+      const relative = path.relative(this.path, file).replaceAll("\\", "/");
+      if (relative && relative !== ".git" && !relative.startsWith(".git/")) candidates.add(relative);
+    }
+    if (!candidates.size) return [];
+    // check-ignore leaves tracked files out: ignore rules do not apply to them.
+    const result = await git(this.path, ["check-ignore", "-z", "--stdin"], { input: [...candidates].join("\0"), allowFailure: true });
+    return result.stdout.split("\0").filter((file) => candidates.has(file));
   }
 
   async readFile(relativePath: string): Promise<string | null> {

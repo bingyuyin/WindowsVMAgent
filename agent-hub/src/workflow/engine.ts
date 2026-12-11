@@ -35,7 +35,7 @@ import {
 import { findingsPrompt, finalPrompt, MAX_REVIEW_DIFF, nudgeFor, positionsPrompt, signoffPrompt, type ReviewTurnBase } from "../agents/reviewPrompts.ts";
 import type { ResolvedReviewTarget } from "../review/target.ts";
 import { evaluatePermission } from "../agents/policy.ts";
-import { requiredRepoSkills, roleGuidance, skillsForRole, type HubSkills } from "../context.ts";
+import { assignmentText, availableSkillsForRole, requiredRepoSkills, roleGuidance, skillsForRole, type HubSkills } from "../context.ts";
 import { DOC_EXTENSIONS, documentProblem, formatOfPath, isDocumentPath, placeholderProblem, renderDocTemplate, type DocTemplates } from "../docs.ts";
 import type { AgentWorkspace, TaskWorkspace } from "../git.ts";
 import {
@@ -102,7 +102,7 @@ import {
   type TestRunInfo,
   type UnitTestCheck,
 } from "../types.ts";
-import { runShellCommand, type CommandRunner } from "../shell.ts";
+import { BUILD_ENVIRONMENT, runShellCommand, type CommandRunner } from "../shell.ts";
 import { CancelledError, errorMessage, firstLine, nowIso, settledWithin, slugify, truncate } from "../util.ts";
 import {
   applyChangePlan,
@@ -119,6 +119,7 @@ import {
   fallbackTestRun,
   heuristicPlan,
   mergeWork,
+  missingCommandFile,
   normalizePlan,
   normalizeReview,
   normalizeTestRun,
@@ -280,6 +281,11 @@ export class WorkflowEngine {
   private currentAuthorWorkspace: AgentWorkspace | null = null;
   /** Template content the current document was seeded with (to detect an unmodified template). */
   private seededDoc: string | null = null;
+  /**
+   * Each author's current round: the files it wrote with its file tools, when the round started, and what the hub
+   * already asked it once (about ignored files, about unit test commands) - a second submission is accepted.
+   */
+  private readonly authorRounds = new Map<AgentRole, { files: Set<string>; since: number; askedAboutIgnored?: boolean; askedAboutCommands?: boolean }>();
   /** Code review reviewers work in parallel: what each one's current turn must submit, and what it submitted. */
   private readonly reviewSteps = new Map<AgentRole, ReviewStep>();
   private readonly reviewSubmissions = new Map<AgentRole, unknown>();
@@ -994,14 +1000,7 @@ export class WorkflowEngine {
     const head = review.target.headSha;
     // What can fail comes first: a retry must not merge the same revision into the working copy twice.
     const diffStat = await workspace.diffStat(workspace.baseSha, head);
-    if (settings.cleanupWorktrees) {
-      await workspace.removeWorktrees();
-      for (const info of task.agents ?? []) {
-        hooks.agent(info.role, (agent) => {
-          agent.workspaceRemoved = true;
-        });
-      }
-    }
+    if (settings.cleanupWorktrees) await this.removeAgentWorktrees(false);
     const requests = finalRound.requests ?? [];
     // Finalizing the same revision again (e.g. the hub stopped right after it) keeps the working copy as it was merged.
     const merged = requests.length > 0 && requests.every((requestId) => task.changeRequests?.find((candidate) => candidate.id === requestId)?.review?.round === finalRound.n);
@@ -1309,6 +1308,7 @@ export class WorkflowEngine {
       }
     }
     const startHead = await ws.head();
+    this.authorRounds.set(role, { files: new Set(), since: Date.now() });
     const fresh = !this.agents.has(role);
     const agent = await this.agentFor(role, kind, ws.path);
     const fromUser = context.lastReview?.by === "user";
@@ -1438,7 +1438,9 @@ export class WorkflowEngine {
     const executeOnly = role === "executor";
     const model = modelFor(task, role);
     const hubNames = (hubSkills?.skills ?? []).map((skill) => skill.name);
-    const skills = skillsForRole(role, task.context).filter((name) => hubNames.includes(name));
+    const work = { changed: await this.changedSoFar(), assignment: assignmentText(task, stageKind) };
+    const skills = skillsForRole(role, task.context, work).filter((name) => hubNames.includes(name));
+    const available = availableSkillsForRole(role, task.context, skills);
     const guidance = await roleGuidance(task.context, role, workingDirectory);
     const repoSkills = requiredRepoSkills(task, role, stageKind, guidance.profiles.flatMap((profile) => profile.skills ?? []));
     const check: SkillCheck = { required: repoSkills, loaded: new Set(), loading: new Map(), reminded: false, waived: false };
@@ -1466,10 +1468,10 @@ export class WorkflowEngine {
         ...(task.context?.skillRoots ?? []).map((root) => path.join(workingDirectory, root)),
         ...(hubSkills?.dir ? [hubSkills.dir] : []),
       ],
-      disabledSkills: hubNames.filter((name) => !skills.includes(name)),
+      disabledSkills: hubNames.filter((name) => !available.includes(name)),
       ...(guidance.excludedInstructions.length ? { excludedInstructions: guidance.excludedInstructions } : {}),
       submit: this.submitChannelFor(role, stageKind),
-      observer: this.watchSkills(role, check, hooks.observer(role, stageKind), workingDirectory),
+      observer: this.trackWrites(role, this.watchSkills(role, check, hooks.observer(role, stageKind), workingDirectory)),
       askUser: (question) => hooks.askUser(role, question),
       turnTimeoutMs: settings.turnTimeoutMinutes * 60_000,
     });
@@ -1503,6 +1505,37 @@ export class WorkflowEngine {
       text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${repoSkills.length ? `; repository skills it must load: ${repoSkills.map((skill) => skill.name).join(", ")}` : ""}${profiles.length ? `; follows the repository's ${profiles.map((profile) => profile.name).join(", ")} agent profile${profiles.length > 1 ? "s" : ""}` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
     });
     return handle;
+  }
+
+  /** Records the files an author writes with its file tools during its round (see {@link recordAuthorRound}). */
+  private trackWrites(role: AgentRole, observer: AgentObserver): AgentObserver {
+    return { ...observer, onWrite: (file) => this.authorRounds.get(role)?.files.add(file) };
+  }
+
+  /**
+   * What the author wrote this round that the repository's ignore rules (a `.gitignore` rule for `docs/`, say) leave out
+   * of its commit, as repository-relative paths. `deliverables` the hub commits anyway: the stage's document and the
+   * documents written next to it. The `others` may be local files - scratch output, a `.env` - so the author decides.
+   */
+  private async ignoredWrites(ws: AgentWorkspace, stage: Stage): Promise<{ deliverables: string[]; others: string[] }> {
+    const written = this.authorRounds.get(ws.role);
+    const files = written ? await ws.ignoredFiles([...written.files], written.since) : [];
+    const doc = isDocStage(stage.kind) ? stage.docPath : undefined;
+    if (!doc) return { deliverables: [], others: files };
+    const folder = path.posix.dirname(doc);
+    const nextToDoc = (file: string) => isDocumentPath(file) && path.posix.dirname(file) === folder;
+    const deliverables = [...new Set([...(await ws.ignoredFiles([path.resolve(ws.path, doc)])), ...files.filter(nextToDoc)])];
+    return { deliverables, others: files.filter((file) => !deliverables.includes(file)) };
+  }
+
+  /** The files the task's change touches so far (base to task head), or none when that cannot be told. */
+  private async changedSoFar(): Promise<string[]> {
+    const { workspace } = this.options;
+    try {
+      return await workspace.changedPaths(workspace.baseSha, await workspace.taskHead());
+    } catch {
+      return [];
+    }
   }
 
   /** Follows the skills an agent session loads: with the skill tool, by viewing a skill's SKILL.md, or as the runtime reports it. */
@@ -1767,6 +1800,20 @@ export class WorkflowEngine {
 
   private async acceptWork(input: WorkSubmissionInput, stageKind: StageKind): Promise<void> {
     const normalized = normalizeWork(input, this.expectedCommentIds, { unitTests: stageKind === "coding", partialResponses: this.partialResponses });
+    const author = this.currentAuthorWorkspace;
+    const round = author ? this.authorRounds.get(author.role) : undefined;
+    // Asked once: an author sure of its command submits it again unchanged, and the manager's run shows what happens.
+    if (author && round && !round.askedAboutCommands && normalized.unit_tests?.status === "passed") {
+      for (const [index, command] of normalized.unit_tests.commands.entries()) {
+        const missing = missingCommandFile(command, (file) => fs.existsSync(path.resolve(author.path, file)));
+        if (missing) {
+          round.askedAboutCommands = true;
+          throw new Error(
+            `\`unit_tests.commands[${index}]\` names \`${missing}\`, which is not there when the command runs from the root of your working directory (${author.path}). The manager re-runs each command from there, not from the folder your shell is in: report the command as it runs from the root, naming files by their path from there, then call submit_work again. If the command is right as it is, submit it again unchanged.`,
+          );
+        }
+      }
+    }
     if (isDocStage(stageKind)) {
       const stage = this.stage(stageKind);
       const ws = this.currentAuthorWorkspace;
@@ -1775,13 +1822,26 @@ export class WorkflowEngine {
       if (problem) {
         throw new Error(`The document '${stage.docPath}' ${problem}. Fix the file at that exact path, then call submit_work again.`);
       }
-      // Further HTML documents written this round must not keep template placeholders.
-      for (const file of ws ? await ws.changedPaths() : []) {
+      // Further HTML documents written this round must not keep template placeholders (also where the repository's
+      // ignore rules reach, which git status does not list).
+      const extras = ws ? [...(await ws.changedPaths()), ...(await ws.ignoredFiles([...(this.authorRounds.get(ws.role)?.files ?? [])]))] : [];
+      for (const file of new Set(extras)) {
         if (file === stage.docPath || formatOfPath(file) !== "html" || !isDocumentPath(file)) continue;
         const extra = await ws!.readFile(file);
         if (extra === null) continue;
         const extraProblem = placeholderProblem(extra);
         if (extraProblem) throw new Error(`The document '${file}' ${extraProblem}. Fix it (or remove the file if it is not needed), then call submit_work again.`);
+      }
+    }
+    // Files the repository's ignore rules leave out of the commit: the author says once whether they belong in it.
+    if (author && round && !round.askedAboutIgnored) {
+      const { others } = await this.ignoredWrites(author, this.stage(stageKind));
+      if (others.length) {
+        round.askedAboutIgnored = true;
+        const one = others.length === 1;
+        throw new Error(
+          `Not submitted yet: the repository's ignore rules exclude ${one ? "a file" : `${others.length} files`} you wrote, so ${one ? "it" : "they"} would be left out of your commit and the reviewer would not see ${one ? "it" : "them"}: ${others.map((file) => `\`${file}\``).join(", ")}. Stage the ones that belong in the change with \`git add -f -- <path>\`; leave local files (scratch output, secrets, build output) out, or delete them. Then call submit_work again.`,
+        );
       }
     }
     this.pendingWork = normalized;
@@ -2137,7 +2197,31 @@ export class WorkflowEngine {
           ? "test fixes"
           : stage.kind;
     const subject = `[agent-hub] ${task.id} ${label} round ${round.n}: ${truncate(firstLine(input.summary), 72)}`;
-    await ws.commitAll(subject, `${task.title}\n\nAuthor agent: ${ROLE_LABELS[role]}\n\n${CO_AUTHOR}`);
+    // What the author wrote where the repository's ignore rules reach would be missing from the commit the reviewer
+    // reviews. The stage's documents go in; the author was asked about the rest when it submitted (see acceptWork).
+    const { deliverables: ignoredFiles, others: leftOut } = await this.ignoredWrites(ws, stage);
+    // The body carries the author's summary: what a reviewer asks to see in the commit message can be answered there.
+    const body = [task.title, truncate(input.summary.replace(/\0/g, "").trim(), 6000), `Author agent: ${ROLE_LABELS[role]}`, CO_AUTHOR].join("\n\n");
+    await ws.commitAll(subject.replace(/\0/g, ""), body, ignoredFiles);
+    const who = ROLE_LABELS[role].toLowerCase();
+    if (ignoredFiles.length) {
+      const one = ignoredFiles.length === 1;
+      hooks.emit({
+        type: "warning",
+        role,
+        text: `The repository's ignore rules exclude ${plural(ignoredFiles.length, "document")} the ${who} wrote; committed ${one ? "it" : "them"} anyway so the reviewer sees the whole change: ${truncate(ignoredFiles.join(", "), 400)}.`,
+        data: { files: ignoredFiles },
+      });
+    }
+    if (leftOut.length) {
+      const one = leftOut.length === 1;
+      hooks.emit({
+        type: "warning",
+        role,
+        text: `Left out of the commit, as the repository's ignore rules exclude ${one ? "it" : "them"}: ${truncate(leftOut.join(", "), 400)}, written by the ${who}. If ${one ? "it belongs" : "they belong"} in the change, ask in a change request for ${one ? "it" : "them"} to be staged with git add -f.`,
+        data: { files: leftOut },
+      });
+    }
     // Also picks up commits an agent made itself despite the instructions.
     const head = await ws.head();
     const commit = head !== startHead ? head : null;
@@ -2196,6 +2280,7 @@ export class WorkflowEngine {
       docSnapshot,
       ...(documents?.length ? { documents } : {}),
       unitTests,
+      ...(ignoredFiles.length ? { ignoredFiles } : {}),
       at: nowIso(),
     };
   }
@@ -2361,6 +2446,29 @@ export class WorkflowEngine {
     };
   }
 
+  /**
+   * Removes the agents' worktrees once the task's work is done. A folder a process still holds open (one the hub could
+   * not stop) stays, with a warning: the work is on the branches, and the folder goes when the task runs again or is deleted.
+   */
+  private async removeAgentWorktrees(announce: boolean): Promise<void> {
+    const { workspace, hooks } = this.options;
+    try {
+      await workspace.removeWorktrees();
+    } catch (error) {
+      hooks.emit({
+        type: "warning",
+        text: `Could not remove the agents' worktrees (${truncate(errorMessage(error), 300)}): a process still holds files in them. The work is on the task branch; the folders are removed when the task runs again or is deleted.`,
+      });
+      return;
+    }
+    for (const info of this.task.agents ?? []) {
+      hooks.agent(info.role, (agent) => {
+        agent.workspaceRemoved = true;
+      });
+    }
+    if (announce) hooks.emit({ type: "info", text: `Removed the agents' worktrees; the task branch ${workspace.taskBranch} and agent branches are kept.` });
+  }
+
   /** Records the task's result. `notRun`: stages that did not run because the coding stage is not approved. */
   private async finalize(notRun: readonly StageKind[] = []): Promise<void> {
     const { workspace, hooks, settings } = this.options;
@@ -2416,15 +2524,7 @@ export class WorkflowEngine {
     };
     const warning = resultWarning(unverified, tests, unitTests);
     if (warning) task.result.warning = warning;
-    if (settings.cleanupWorktrees) {
-      await workspace.removeWorktrees();
-      for (const info of task.agents ?? []) {
-        hooks.agent(info.role, (agent) => {
-          agent.workspaceRemoved = true;
-        });
-      }
-      hooks.emit({ type: "info", text: `Removed the agents' worktrees; the task branch ${workspace.taskBranch} and agent branches are kept.` });
-    }
+    if (settings.cleanupWorktrees) await this.removeAgentWorktrees(true);
     task.phase = "done";
     hooks.emit({
       type: "info",
@@ -2460,11 +2560,12 @@ export function resultWarning(unverified: Stage["unverified"], tests: TestRunInf
 const CANCELLED_RUN: UnitTestRun = { passed: false, command: "", problem: "was cancelled", output: "", durationMs: 0, exitCode: null, stopped: "cancelled" };
 
 /**
- * Environment of the manager's unit test runs: a per-task temp folder, no MSBuild nodes outliving the run, and the
- * worktree's own Python virtual environment and node_modules/.bin first on PATH, as if the agent had activated them.
+ * Environment of the manager's unit test runs: a per-task temp folder, no MSBuild nodes or compiler server outliving the
+ * run, and the worktree's own Python virtual environment and node_modules/.bin first on PATH, as if the agent had
+ * activated them.
  */
 export function testRunEnv(worktree: string, tempDir: string): Record<string, string> {
-  const env: Record<string, string> = { TMP: tempDir, TEMP: tempDir, TMPDIR: tempDir, MSBUILDDISABLENODEREUSE: "1" };
+  const env: Record<string, string> = { TMP: tempDir, TEMP: tempDir, TMPDIR: tempDir, ...BUILD_ENVIRONMENT };
   const bins: string[] = [];
   const venv = [".venv", "venv"].map((name) => path.join(worktree, name)).find((dir) => fs.existsSync(path.join(dir, "pyvenv.cfg")));
   if (venv) {

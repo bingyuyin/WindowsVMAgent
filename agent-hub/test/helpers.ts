@@ -80,10 +80,12 @@ export const steps =
     for (const part of parts) await part(spec, prompt);
   };
 
+/** The agent writes a file with a file tool: the runtime asks the hub for the write first, which the hub records. */
 export const writeFile =
   (relativePath: string, content: string): Step =>
   (spec) => {
     const file = path.join(spec.workingDirectory, relativePath);
+    spec.observer.onWrite?.(file);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, content);
   };

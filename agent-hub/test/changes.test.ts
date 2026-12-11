@@ -42,6 +42,7 @@ describe("change requests re-planned by the manager", () => {
           assert.match(prompt, /- Type: Design; stages: Design\. When the user asked for U1, it had finished\./);
           assert.match(prompt, /- Design stage: approved in round 1; deliverable `docs\/designs\/[^`]+\.md`\./);
           assert.match(prompt, /- Task branch `agent-hub\/t-001-[^`]+` at [0-9a-f]{10}: 1 commit\(s\) \(1 file changed, 3 insertions\(\+\)\) since the base `main`/);
+          assert.match(prompt, /When the request adds a deliverable the task's plan did not have .* end the `rationale` by suggesting the user make such work a follow-up task/);
         }, submitChangePlan(["design", "coding"], undefined, { coding: "Implement the LRU cache from the approved design in cache.js, with a unit test" }, "The design is approved; implementing it needs the coding team.")),
       ],
       coder: [

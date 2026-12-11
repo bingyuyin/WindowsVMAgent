@@ -19,6 +19,8 @@ and constraints exist and are described accurately.
 - **Risks** - failure modes, migration and backward compatibility, rollback.
 - **Testability** - the testing plan covers the risky parts.
 - **Actionability** - the implementation plan is ordered and specific enough to execute.
+- **Language idioms** - where the design turns on them, load the hub's best-practice skill for that
+  language (`rust-best-practices`, `dotnet-best-practices`, ...) to check them.
 - **Presentation** (HTML designs) - no leftover template placeholders (`data-placeholder`), summary
   first, diagrams for architecture and flows with valid Mermaid syntax, tables for comparisons; no
   external resources besides the template's Mermaid loader (`<script data-hub-mermaid>`), which is

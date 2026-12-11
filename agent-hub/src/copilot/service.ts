@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { CopilotClient, type CopilotSession, type ModelInfo } from "@github/copilot-sdk";
+import { BUILD_ENVIRONMENT, withEnv } from "../shell.ts";
 import { errorMessage, nowIso, randomId } from "../util.ts";
 
 export type RuntimeState = "stopped" | "starting" | "ready" | "error";
@@ -126,6 +127,8 @@ export class CopilotService {
         baseDirectory: this.options.copilotHome,
         workingDirectory: this.options.workingDirectory,
         logLevel: this.options.logLevel,
+        // The agents' shells inherit the runtime's environment: their builds leave no compiler server or MSBuild nodes running.
+        env: withEnv(process.env, BUILD_ENVIRONMENT),
         clientInfo: { applicationName: "copilot-agent-hub", applicationVersion: "0.1.0" },
       });
       await client.start();

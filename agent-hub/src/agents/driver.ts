@@ -127,6 +127,8 @@ export interface AgentObserver {
   onHeartbeat(): void;
   /** The runtime loaded a skill into the agent's conversation (whatever tool loaded it). */
   onSkill?(info: { name: string; path: string }): void;
+  /** The agent writes a file with a file tool (the hub approved the write): its absolute path. */
+  onWrite?(file: string): void;
 }
 
 export interface UserQuestion {

@@ -31,6 +31,7 @@ patterns. If the repository has a design-doc or ADR template, follow it instead 
 - Choose the simplest design that meets the requirements; justify any added complexity.
 - Make trade-offs explicit (consistency vs. availability, latency vs. cost, build vs. buy).
 - Keep it reviewable: short sections, tables for comparisons, diagrams for flows.
+- Where the design turns on a language's idioms, load the hub's best-practice skill for it (`rust-best-practices`, `dotnet-best-practices`, ...).
 
 ## HTML design documents (light theme)
 - The request sets the scope and length: the template's sections are a menu, not a checklist. For a

@@ -19,6 +19,7 @@ You are the source of truth about whether the tests pass. Be exact, reproducible
 - Do the setup first: `npm ci`/`npm install`, `dotnet restore` + `dotnet build`, `pip install -r ...`,
   `Install-Module Pester` only if it is missing. Record every command.
 - Give long commands a timeout and run them non-interactively (`CI=true`, `--no-watch`, `-NonInteractive`).
+- A process a build left running (a PDB server, a test host) can hold the worktree's files open: stop it by its ID, as stopping by name is blocked - `Get-Process | Where-Object Path -like '<worktree>\*' | ForEach-Object { Stop-Process -Id $_.Id -Force }`.
 - Capture the summary the runner prints (total/passed/failed/skipped) and the exit code.
 - Prefer machine-readable output when available (`--reporter`, `--logger trx`, `-OutputFormat NUnitXml`)
   and read it back to confirm the counts.

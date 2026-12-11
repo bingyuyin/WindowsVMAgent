@@ -1,4 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import path from "node:path";
+
+/**
+ * Build settings for every command the agents and the manager's test runs start: no MSBuild nodes and no C# compiler
+ * server outliving a build. Left running, they hold files in the task's worktree open, so it cannot be cleaned or
+ * removed (EBUSY, EPERM), and agents had to remember `-p:UseSharedCompilation=false` themselves.
+ */
+export const BUILD_ENVIRONMENT: Readonly<Record<string, string>> = { MSBUILDDISABLENODEREUSE: "1", UseSharedCompilation: "false" };
 
 export interface CommandRunOptions {
   cwd: string;
@@ -145,7 +153,7 @@ function run(file: string, args: string[], options: CommandRunOptions): Promise<
 }
 
 /** Environment variables are case-insensitive on Windows, so an override replaces any differently cased original. */
-function withEnv(base: NodeJS.ProcessEnv, overrides: Record<string, string>): NodeJS.ProcessEnv {
+export function withEnv(base: NodeJS.ProcessEnv, overrides: Record<string, string>): NodeJS.ProcessEnv {
   const env = { ...base };
   for (const [key, value] of Object.entries(overrides)) {
     if (process.platform === "win32") {
@@ -167,4 +175,38 @@ function killTree(child: ChildProcess): void {
   } catch {
     child.kill("SIGKILL");
   }
+}
+
+const STOP_PROCESSES = [
+  "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ProcessId -ne [int]$env:HUB_PID -and $_.ExecutablePath.StartsWith($env:HUB_STOP_ROOT, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {",
+  "  try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $_.ProcessId } catch {}",
+  "}",
+].join("\n");
+
+/**
+ * Stops, by their IDs, the processes running a program from inside a folder (Windows): a build's PDB server or a test
+ * host started from a task's worktree keeps running after the build and holds the folder's files open, so it cannot be
+ * deleted. A process that merely uses the folder is not stopped. Elsewhere open files do not keep a folder from being
+ * deleted. Resolves to the IDs of the processes it stopped.
+ */
+export function stopProcessesIn(folder: string): Promise<number[]> {
+  if (process.platform !== "win32") return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const child = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(STOP_PROCESSES, "utf16le").toString("base64")], {
+      env: { ...process.env, HUB_STOP_ROOT: path.resolve(folder) + path.sep, HUB_PID: String(process.pid) },
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let output = "";
+    const timer = setTimeout(() => child.kill(), 60_000);
+    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString("utf8")));
+    child.once("error", () => {
+      clearTimeout(timer);
+      resolve([]);
+    });
+    child.once("close", () => {
+      clearTimeout(timer);
+      resolve(output.split(/\s+/).map(Number).filter((id) => Number.isInteger(id) && id > 0));
+    });
+  });
 }

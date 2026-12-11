@@ -1,4 +1,6 @@
+import path from "node:path";
 import type { PlanSubmissionInput, ReviewSubmissionInput, TestRunSubmissionInput, UnitTestsInput, WorkSubmissionInput } from "../agents/driver.ts";
+import { splitCommandText, tokenize } from "../agents/policy.ts";
 import { parseReviewTarget } from "../review/target.ts";
 import { FAILURE_CATEGORIES, SEVERITIES, STAGE_ORDER, type FailureCategory, type Severity, type StageKind, type TestStatus, type UnrelatedFailure, type Verdict } from "../types.ts";
 import { errorMessage, truncate } from "../util.ts";
@@ -165,6 +167,53 @@ export function mergeWork(previous: WorkSubmissionInput, next: WorkSubmissionInp
     comment_responses: [...(previous.comment_responses ?? []).filter((response) => !revised.has(response.comment_id)), ...(next.comment_responses ?? [])],
     unit_tests: next.unit_tests,
   };
+}
+
+/**
+ * Files a test command names that are always paths, which exist before it runs: manifests, projects and solutions.
+ * Script and test file names are not checked - test runners take them as patterns (`npx jest parser.test.ts`).
+ */
+const COMMAND_FILE = /(\.(csproj|fsproj|vbproj|vcxproj|proj|sln|slnx|slnf)|(^|[\\/])(Cargo\.toml|pyproject\.toml|package\.json|pom\.xml|build\.gradle(\.kts)?|CMakeLists\.txt|go\.mod))$/i;
+/** Options that run a command in another folder (`npm --prefix`, `yarn --cwd`, `make -C`): its paths are relative to that one. */
+const ELSEWHERE = /^(--prefix|--cwd|-C|--dir|--directory|--working-directory|-WorkingDirectory|--rootdir)(=|$)/i;
+const CHANGE_FOLDER = new Set(["cd", "chdir", "set-location", "sl", "pushd", "push-location"]);
+const BACK_FOLDER = new Set(["popd", "pop-location"]);
+
+/**
+ * The first manifest, project or solution a unit test command names that is not there when the command runs from the
+ * root of the author's worktree, as the manager runs it (following `cd`, `Set-Location` and `Push-Location` in the
+ * command), or null. A command written for the folder the agent's shell had moved to (`cargo test --manifest-path
+ * Cargo.toml` after `cd crates/core`) would fail in the manager's run as if the tests failed.
+ */
+export function missingCommandFile(command: string, exists: (relativePath: string) => boolean): string | null {
+  let folder = "";
+  const pushed: string[] = [];
+  for (const statement of splitCommandText(command)) {
+    const tokens = tokenize(statement);
+    const name = (tokens[0] ?? "").toLowerCase();
+    if (CHANGE_FOLDER.has(name)) {
+      const target = tokens.slice(1).find((token) => !token.startsWith("-"));
+      // A folder the hub cannot place (a variable, the home folder, the previous folder): what follows is not checked.
+      if (!target || /[$%~*?`]/.test(target)) return null;
+      if (name === "pushd" || name === "push-location") pushed.push(folder);
+      folder = path.isAbsolute(target) ? target : path.join(folder, target);
+      continue;
+    }
+    if (BACK_FOLDER.has(name)) {
+      folder = pushed.pop() ?? "";
+      continue;
+    }
+    if (tokens.some((token) => ELSEWHERE.test(token))) continue;
+    for (const token of tokens) {
+      const values = (token.startsWith("-") && token.includes("=") ? token.slice(token.indexOf("=") + 1) : token).split(",");
+      for (const value of values) {
+        // Patterns, variables, code and URLs are not files.
+        if (!COMMAND_FILE.test(value) || /[\s$%*?{}()<>|&;`~]/.test(value) || /^[a-z][\w+.-]*:\/\//i.test(value)) continue;
+        if (!exists(path.isAbsolute(value) ? value : path.join(folder, value))) return value;
+      }
+    }
+  }
+  return null;
 }
 
 /** Best-effort review when a reviewer never called submit_review. */

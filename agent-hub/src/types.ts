@@ -142,6 +142,11 @@ export interface AuthorSubmission {
   documents?: DocumentSnapshot[];
   /** Coding rounds: the author's unit tests, re-run by the manager before the review. */
   unitTests?: UnitTestCheck;
+  /**
+   * Documents the author wrote that the repository's ignore rules exclude (a `.gitignore` rule for `docs/`, say) - the
+   * stage's document and those next to it: the hub committed them anyway, so the reviewer sees the whole change.
+   */
+  ignoredFiles?: string[];
   at: string;
 }
 

@@ -87,15 +87,76 @@ const STACK_SKILLS: Record<string, string> = {
 
 /** Roles that design, write, review or test code also apply the best practices of the repository's technologies. */
 const TECH_ROLES: ReadonlySet<AgentRole> = new Set(["designer", "design-reviewer", "coder", "resolver", "code-reviewer", "executor", "fixer", "lead-reviewer", "peer-reviewer"]);
+/** Design roles load no technology skill up front: their skills point them to one when a design turns on a technology. */
+const DESIGN_ROLES: ReadonlySet<AgentRole> = new Set(["designer", "design-reviewer"]);
+/** Roles that review or run a change rather than write it: a change that touches no code needs no language's practices. */
+const CHANGE_ROLES: ReadonlySet<AgentRole> = new Set(["code-reviewer", "lead-reviewer", "peer-reviewer", "resolver", "executor"]);
+
+/** The technology of a file (a `discoverContext` stack label), by its extension or name. */
+const FILE_STACKS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\.rs$|(^|\/)Cargo\.(toml|lock)$/i, "Rust"],
+  [/\.(cs|csx|csproj|fs|fsx|fsproj|vb|vbproj|sln|slnx|slnf|razor|cshtml)$/i, ".NET"],
+  [/\.(ps1|psm1|psd1)$/i, "PowerShell"],
+  [/\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ixx|inl|vcxproj|cmake)$|(^|\/)CMakeLists\.txt$/i, "C/C++"],
+  [/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|(^|\/)(package\.json|tsconfig\.json)$/i, "TypeScript"],
+  [/\.(py|pyi)$|(^|\/)(pyproject\.toml|setup\.py|setup\.cfg|requirements[^/]*\.txt)$/i, "Python"],
+  [/\.go$|(^|\/)go\.(mod|sum)$/i, "Go"],
+  [/\.(java|kt|kts)$|(^|\/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?)$/i, "Java (Maven)"],
+];
 
 export function techSkillsFor(stack: readonly string[]): string[] {
   return [...new Set(stack.map((label) => STACK_SKILLS[label]).filter((skill): skill is string => Boolean(skill)))];
 }
 
-/** Hub skills an agent is asked to load: its role's skills plus the skills for the repository's technologies. */
-export function skillsForRole(role: AgentRole, context: Pick<RepoContext, "stack"> | undefined): string[] {
-  const tech = TECH_ROLES.has(role) ? techSkillsFor(context?.stack ?? []) : [];
-  return [...new Set([...ROLE_SKILLS[role], ...tech])];
+/** Hub skills for the technologies of these files (a Rust file calls for `rust-best-practices`). */
+export function techSkillsForFiles(files: readonly string[]): string[] {
+  return techSkillsFor(files.flatMap((file) => FILE_STACKS.filter(([pattern]) => pattern.test(file.replace(/\\/g, "/"))).map(([, label]) => label)));
+}
+
+/** The words of a text that name files of a known technology: `src/parser.rs`, `Cargo.toml`, `build.ps1`. */
+export function filesNamedIn(text: string): string[] {
+  const words = text.split(/[\s`'"()[\]{},;:<>|*]+/).map((word) => word.replace(/[.!?]+$/, ""));
+  return [...new Set(words.filter((word) => FILE_STACKS.some(([pattern]) => pattern.test(word.replace(/\\/g, "/")))))];
+}
+
+/** What an agent's work is about, for choosing its technology skills: the files changed so far, and the text of its assignment. */
+export interface AgentWork {
+  /** The files the task's change touches so far (base..task head). */
+  changed?: readonly string[];
+  /** The request and the manager's assignment for the agent's stage. */
+  assignment?: string;
+}
+
+/**
+ * Hub skills an agent is asked to load: its role's skills plus the best practices of the technologies its work touches -
+ * the files the change so far touches, or else the files its assignment names. Only when neither says (and no change
+ * exists yet to review or run) does it get the skills for the repository's whole stack. Design roles get none up front.
+ */
+export function skillsForRole(role: AgentRole, context: Pick<RepoContext, "stack"> | undefined, work: AgentWork = {}): string[] {
+  return [...new Set([...ROLE_SKILLS[role], ...(TECH_ROLES.has(role) && !DESIGN_ROLES.has(role) ? techSkillsForWork(role, context, work) : [])])];
+}
+
+function techSkillsForWork(role: AgentRole, context: Pick<RepoContext, "stack"> | undefined, work: AgentWork): string[] {
+  const changed = techSkillsForFiles(work.changed ?? []);
+  if (changed.length) return changed;
+  const named = techSkillsForFiles(filesNamedIn(work.assignment ?? ""));
+  if (named.length) return named;
+  // A change that touches no code (documents, configuration) is reviewed and run without any language's practices.
+  if (work.changed?.length && CHANGE_ROLES.has(role)) return [];
+  return techSkillsFor(context?.stack ?? []);
+}
+
+/**
+ * Hub skills an agent may load besides those it is asked to: for the roles that work with code, the best practices of
+ * every technology in the repository's stack, for when its work turns out to touch one more.
+ */
+export function availableSkillsForRole(role: AgentRole, context: Pick<RepoContext, "stack"> | undefined, asked: readonly string[]): string[] {
+  return [...new Set([...asked, ...(TECH_ROLES.has(role) ? techSkillsFor(context?.stack ?? []) : [])])];
+}
+
+/** The text of what an agent is asked to do: the request (with its change requests) and the manager's assignment for its stage. */
+export function assignmentText(task: Task, stage: StageKind | undefined): string {
+  return [requestText(task), stage ? (task.plan?.instructions[stage] ?? "") : ""].join("\n");
 }
 
 /** Words of a skill name that say nothing about when it applies ("rust-best-practices" applies to Rust work). */
