@@ -35,7 +35,22 @@ import {
 import { findingsPrompt, finalPrompt, MAX_REVIEW_DIFF, nudgeFor, positionsPrompt, signoffPrompt, type ReviewTurnBase } from "../agents/reviewPrompts.ts";
 import type { ResolvedReviewTarget } from "../review/target.ts";
 import { evaluatePermission } from "../agents/policy.ts";
-import { assignmentText, availableSkillsForRole, requiredRepoSkills, roleGuidance, skillsForRole, type HubSkills } from "../context.ts";
+import {
+  assignmentText,
+  availableSkillsForRole,
+  MAX_RELATED_REPOS,
+  relatedRepoViews,
+  relatedSummary,
+  requiredRepoSkills,
+  roleGuidance,
+  skillRootsIn,
+  skillsForRole,
+  type HubSkills,
+  type RelatedRepoView,
+  type RelatedSkill,
+  type RepoIdentity,
+  type RequiredSkill,
+} from "../context.ts";
 import { DOC_EXTENSIONS, documentProblem, formatOfPath, isDocumentPath, placeholderProblem, renderDocTemplate, type DocTemplates } from "../docs.ts";
 import type { AgentWorkspace, TaskWorkspace } from "../git.ts";
 import {
@@ -80,7 +95,6 @@ import {
   type AuthorSubmission,
   type ChangeRequest,
   type CodeReview,
-  type ContextSkill,
   type CuratedComment,
   type DocumentSnapshot,
   type NewCommEntry,
@@ -91,6 +105,7 @@ import {
   type ReviewerEntry,
   type ReviewPhase,
   type PlannedReview,
+  type RelatedRepo,
   type ReviewTarget,
   type ReviewRound,
   type ReviewSubmission,
@@ -121,6 +136,7 @@ import {
   mergeWork,
   missingCommandFile,
   normalizePlan,
+  normalizeRelatedRepos,
   normalizeReview,
   normalizeTestRun,
   normalizeWork,
@@ -166,6 +182,16 @@ export interface EngineOptions {
     resolve(target: string, base?: string): Promise<ResolvedReviewTarget>;
     adopt(resolved: ResolvedReviewTarget): Promise<TaskWorkspace>;
   };
+  /**
+   * The other repositories registered in the hub, which a task may concern besides its own (see {@link RelatedRepo}):
+   * `candidates` lists them for the manager's planner, `relate` reads the guidance of those it names, and `folder` is
+   * where one is on this machine (from the hub's registry).
+   */
+  repos?: {
+    candidates(): RepoIdentity[];
+    relate(ids: readonly string[]): Promise<RelatedRepo[]>;
+    folder(id: string): string | null;
+  };
 }
 
 interface ActiveAgent {
@@ -189,7 +215,7 @@ interface ReviewStep {
 
 /** One agent session's repository skills: those it must load and the skills it loaded (a fresh session starts over). */
 interface SkillCheck {
-  required: ContextSkill[];
+  required: RequiredSkill[];
   loaded: Set<string>;
   /** Tool calls that load a skill, until they finish. */
   loading: Map<string, string>;
@@ -297,6 +323,8 @@ export class WorkflowEngine {
   /** While the manager re-plans the task for change requests: its validated decision once the planner submits. */
   private replanning = false;
   private pendingChange: ChangeDecision | null = null;
+  /** The guidance of the repositories the planner's accepted plan names in `related_repos` that the task did not concern yet. */
+  private pendingRelated: RelatedRepo[] = [];
   private readonly skillChecks = new Map<AgentRole, SkillCheck>();
 
   constructor(task: Task, options: EngineOptions) {
@@ -408,7 +436,8 @@ export class WorkflowEngine {
       hooks.comm({ from: "manager", to: role, kind: "assign", text: "Plan the task: choose the sub-agent teams to create and write their assignments" });
       this.pendingPlan = null;
       this.plannedReview = null;
-      const prompt = plannerPrompt(task, task.context);
+      this.pendingRelated = [];
+      const prompt = plannerPrompt(task, task.context, this.options.repos?.candidates() ?? []);
       let result: TurnResult = {};
       let lost: AgentUnrecoverableError | null = null;
       try {
@@ -456,10 +485,12 @@ export class WorkflowEngine {
         instructions: plan.instructions,
         briefing: plan.briefing,
         ...(plan.skills ? { skills: plan.skills } : {}),
+        ...(plan.relatedRepos?.length ? { relatedRepos: plan.relatedRepos } : {}),
         ...(plan.review ? { review: plan.review } : {}),
         fallback: fallback || undefined,
         plannedAt: nowIso(),
       };
+      if (!fallback) this.addRelated(this.pendingRelated);
       task.stages = plan.stages.map((kind) => ({ kind, status: "pending", rounds: [], nextCommentNumber: 1 }));
       this.announcePlan(role);
       const early = pendingChangeRequests(task);
@@ -553,6 +584,7 @@ export class WorkflowEngine {
     let status: AgentStatus = "done";
     let problem = "";
     this.pendingChange = null;
+    this.pendingRelated = [];
     try {
       const head = await workspace.taskHead();
       const ws = await workspace.prepareReviewer(role, head);
@@ -565,11 +597,17 @@ export class WorkflowEngine {
         info.assignment = `Re-evaluating the task for change request ${ids}`;
       });
       hooks.comm({ from: "manager", to: role, kind: "assign", text: `Re-plan the task for change request ${ids}: decide which teams handle it and write their assignments` });
-      const prompt = changePlannerPrompt(task, requests, task.context, {
-        head,
-        commits: await workspace.commitCount(workspace.baseSha, head),
-        shortStat: await workspace.shortStat(workspace.baseSha, head),
-      });
+      const prompt = changePlannerPrompt(
+        task,
+        requests,
+        task.context,
+        {
+          head,
+          commits: await workspace.commitCount(workspace.baseSha, head),
+          shortStat: await workspace.shortStat(workspace.baseSha, head),
+        },
+        this.options.repos?.candidates() ?? [],
+      );
       this.replanning = true;
       let result: TurnResult = {};
       try {
@@ -610,6 +648,7 @@ export class WorkflowEngine {
       hooks.emit({ type: "warning", text: decision.rationale });
     }
     const applied = applyChangePlan(task, requests, decision, nowIso());
+    if (!decision.fallback) this.addRelated(this.pendingRelated);
     const flow = describeChange(applied);
     hooks.emit({
       type: "info",
@@ -1442,7 +1481,9 @@ export class WorkflowEngine {
     const skills = skillsForRole(role, task.context, work).filter((name) => hubNames.includes(name));
     const available = availableSkillsForRole(role, task.context, skills);
     const guidance = await roleGuidance(task.context, role, workingDirectory);
-    const repoSkills = requiredRepoSkills(task, role, stageKind, guidance.profiles.flatMap((profile) => profile.skills ?? []));
+    const related = this.relatedViews();
+    const relatedSkills = related.flatMap((view) => view.skills);
+    const repoSkills = requiredRepoSkills(task, role, stageKind, guidance.profiles.flatMap((profile) => profile.skills ?? []), relatedSkills);
     const check: SkillCheck = { required: repoSkills, loaded: new Set(), loading: new Map(), reminded: false, waived: false };
     this.skillChecks.set(role, check);
     const handle = await driver.start({
@@ -1460,6 +1501,7 @@ export class WorkflowEngine {
             stageKind && isDocStage(stageKind) ? (this.task.stages.find((stage) => stage.kind === stageKind)?.docFormat ?? "markdown") : undefined,
           guidance,
           repoSkills,
+          related,
         },
       ),
       readOnly,
@@ -1467,15 +1509,20 @@ export class WorkflowEngine {
       skillDirectories: [
         ...(task.context?.skillRoots ?? []).map((root) => path.join(workingDirectory, root)),
         ...(hubSkills?.dir ? [hubSkills.dir] : []),
+        // Last: the runtime takes the first skill of a name, so a related repository's skill never replaces the task's or the hub's.
+        ...related.flatMap((view) => skillRootsIn(view.folder)),
       ],
       disabledSkills: hubNames.filter((name) => !available.includes(name)),
+      // The related repositories may be read (never written): the agent works with their code and guidance.
+      ...(related.length ? { readRoots: related.map((view) => view.folder) } : {}),
       ...(guidance.excludedInstructions.length ? { excludedInstructions: guidance.excludedInstructions } : {}),
       submit: this.submitChannelFor(role, stageKind),
-      observer: this.trackWrites(role, this.watchSkills(role, check, hooks.observer(role, stageKind), workingDirectory)),
+      observer: this.trackWrites(role, this.watchSkills(role, check, hooks.observer(role, stageKind), workingDirectory, relatedSkills)),
       askUser: (question) => hooks.askUser(role, question),
       turnTimeoutMs: settings.turnTimeoutMinutes * 60_000,
     });
     const profiles = guidance.profiles.map((profile) => ({ name: profile.name, path: profile.path }));
+    const fromRelated = Object.fromEntries(repoSkills.filter((skill) => skill.repo).map((skill) => [skill.name, skill.repo!]));
     hooks.trackSession(role, handle.sessionId);
     hooks.agent(role, (info) => {
       info.model = model;
@@ -1485,6 +1532,8 @@ export class WorkflowEngine {
       else delete info.repoSkills;
       if (check.loaded.size) info.loadedSkills = [...check.loaded];
       else delete info.loadedSkills;
+      if (Object.keys(fromRelated).length) info.relatedSkills = fromRelated;
+      else delete info.relatedSkills;
       if (profiles.length) info.profiles = profiles;
       else delete info.profiles;
     });
@@ -1502,7 +1551,7 @@ export class WorkflowEngine {
       to: role,
       kind: "spawn",
       stage: stageKind,
-      text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${repoSkills.length ? `; repository skills it must load: ${repoSkills.map((skill) => skill.name).join(", ")}` : ""}${profiles.length ? `; follows the repository's ${profiles.map((profile) => profile.name).join(", ")} agent profile${profiles.length > 1 ? "s" : ""}` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
+      text: `Started a ${replacing ? "fresh " : ""}${label} session on ${model}${access}${skills.length ? `; skills: ${skills.join(", ")}` : ""}${repoSkills.length ? `; repository skills it must load: ${repoSkills.map((skill) => skill.name).join(", ")}` : ""}${profiles.length ? `; follows the repository's ${profiles.map((profile) => profile.name).join(", ")} agent profile${profiles.length > 1 ? "s" : ""}` : ""}${related.length ? `; may read the related ${related.length > 1 ? "repositories" : "repository"} ${related.map((view) => view.related.name).join(", ")} and load ${related.length > 1 ? "their" : "its"} skills` : ""}${replacing ? "; it replaces the stuck session and gets the full assignment" : ""}`,
     });
     return handle;
   }
@@ -1538,27 +1587,47 @@ export class WorkflowEngine {
     }
   }
 
+  /**
+   * The task's related repositories as this hub has them: their folders, from the hub's registry (a repository no longer
+   * registered is left out), and their skills - shadowed where the task's repository or the hub uses the name.
+   */
+  private relatedViews(): RelatedRepoView[] {
+    const related = this.task.context?.related ?? [];
+    const repos = this.options.repos;
+    if (!related.length || !repos) return [];
+    const taken = [...(this.task.context?.skills ?? []).map((skill) => skill.name), ...(this.options.hubSkills?.skills ?? []).map((skill) => skill.name)];
+    return relatedRepoViews(related, (id) => repos.folder(id), taken);
+  }
+
   /** Follows the skills an agent session loads: with the skill tool, by viewing a skill's SKILL.md, or as the runtime reports it. */
-  private watchSkills(role: AgentRole, check: SkillCheck, observer: AgentObserver, worktree: string): AgentObserver {
+  private watchSkills(role: AgentRole, check: SkillCheck, observer: AgentObserver, worktree: string, related: readonly RelatedSkill[] = []): AgentObserver {
     const repoSkills = (this.task.context?.skills ?? []).filter((skill) => skill.source === "repo");
     const hubSkills = this.options.hubSkills;
+    // A shadowed skill of a related repository shares its name with another skill, so reading it loads nothing the hub tracks.
+    const relatedSkills = related.filter((skill) => !skill.shadowed);
+    const fileKey = (file: string) => (process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file));
+    const relatedFiles = new Map(relatedSkills.map((skill) => [fileKey(skill.file), skill]));
     const skillAt = (file: string | undefined): string | undefined => {
       if (!file) return undefined;
       const relative = path.relative(worktree, file).replace(/\\/g, "/").toLowerCase();
       const repo = repoSkills.find((skill) => skill.path.toLowerCase() === relative);
-      if (repo || !hubSkills?.dir) return repo?.name;
+      if (repo) return repo.name;
+      const other = relatedFiles.get(fileKey(path.resolve(worktree, file)));
+      if (other || !hubSkills?.dir) return other?.name;
       const [folder, name, ...rest] = path.relative(hubSkills.dir, file).replace(/\\/g, "/").split("/");
       return name?.toLowerCase() === "skill.md" && !rest.length ? hubSkills.skills.find((skill) => skill.path === folder)?.name : undefined;
     };
-    const known = [...repoSkills, ...(hubSkills?.skills ?? [])];
+    const known = [...repoSkills, ...(hubSkills?.skills ?? []), ...relatedSkills];
     const canonical = (name: string) => known.find((skill) => skill.name.toLowerCase() === name.toLowerCase())?.name ?? name;
     const loaded = (skill: string) => {
       if (check.loaded.has(skill)) return;
       check.loaded.add(skill);
       // A late event of a session that was replaced does not change the agent's state.
       if (this.skillChecks.get(role) !== check) return;
+      const from = relatedSkills.find((candidate) => candidate.name === skill)?.repo;
       this.options.hooks.agent(role, (agent) => {
         agent.loadedSkills = [...check.loaded];
+        if (from) agent.relatedSkills = { ...agent.relatedSkills, [skill]: from };
       });
     };
     return {
@@ -1671,14 +1740,18 @@ export class WorkflowEngine {
    * now: a wrong pull request or branch goes back to the planner to fix.
    */
   private async acceptPlan(input: PlanSubmissionInput): Promise<void> {
+    // Repositories the planner names in `related_repos`: their skills may be named in `skills` too.
+    const related = await this.plannedRelated(input);
+    const relatedSkills = this.relatedSkillNames(related.found);
     if (this.replanning) {
-      this.pendingChange = normalizeChangePlan(input, this.task);
+      const decision = normalizeChangePlan(input, this.task, relatedSkills);
+      if (related.ids.length) decision.relatedRepos = related.ids;
+      this.pendingChange = decision;
+      this.pendingRelated = related.found;
       return;
     }
-    const plan = normalizePlan(
-      input,
-      (this.task.context?.skills ?? []).filter((skill) => skill.source === "repo").map((skill) => skill.name),
-    );
+    const plan = normalizePlan(input, [...(this.task.context?.skills ?? []).filter((skill) => skill.source === "repo").map((skill) => skill.name), ...relatedSkills]);
+    if (related.ids.length) plan.relatedRepos = related.ids;
     // A request that reads as a review goes to the review team unless the planner, told so, confirms otherwise.
     const request = this.reviewRequest;
     if (request && !plan.review && !this.reviewRequestChallenged) {
@@ -1699,6 +1772,42 @@ export class WorkflowEngine {
     }
     this.plannedReview = resolved;
     this.pendingPlan = plan;
+    this.pendingRelated = related.found;
+  }
+
+  /**
+   * The registered repositories a plan names in `related_repos`: their ids (an unknown name goes back to the planner),
+   * and the guidance of those the task does not concern yet.
+   */
+  private async plannedRelated(input: PlanSubmissionInput): Promise<{ ids: string[]; found: RelatedRepo[] }> {
+    const repos = this.options.repos;
+    const value = (input as unknown as Record<string, unknown>).related_repos;
+    if (!repos || value === undefined || value === null) return { ids: [], found: [] };
+    const ids = normalizeRelatedRepos(value, repos.candidates(), this.task.repoId);
+    const known = new Set((this.task.context?.related ?? []).map((related) => related.repoId));
+    const fresh = ids.filter((id) => !known.has(id));
+    return { ids, found: fresh.length ? await repos.relate(fresh) : [] };
+  }
+
+  /** The related repositories' skills a plan may name (with `extra`, repositories it names now): those no other skill shadows. */
+  private relatedSkillNames(extra: readonly RelatedRepo[]): string[] {
+    const repos = this.options.repos;
+    const related = [...(this.task.context?.related ?? []), ...extra];
+    if (!repos || !related.length) return [];
+    const taken = [...(this.task.context?.skills ?? []).map((skill) => skill.name), ...(this.options.hubSkills?.skills ?? []).map((skill) => skill.name)];
+    return relatedRepoViews(related, (id) => repos.folder(id), taken).flatMap((view) => view.skills.filter((skill) => !skill.shadowed).map((skill) => skill.name));
+  }
+
+  /** Adds the repositories the manager found the task concerns to its context: the agents it starts from now on get them. */
+  private addRelated(found: readonly RelatedRepo[]): void {
+    const context = this.task.context;
+    if (!found.length || !context) return;
+    const known = new Set((context.related ?? []).map((related) => related.repoId));
+    const fresh = found.filter((related) => !known.has(related.repoId)).slice(0, Math.max(0, MAX_RELATED_REPOS - known.size));
+    if (!fresh.length) return;
+    context.related = [...(context.related ?? []), ...fresh];
+    for (const related of fresh) this.options.hooks.emit({ type: "info", text: relatedSummary(related), data: { relatedRepo: related.repoId } });
+    this.options.hooks.update();
   }
 
   private resolvePlannedReview(review: PlannedReview): Promise<ResolvedReviewTarget> {

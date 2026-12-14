@@ -212,7 +212,7 @@ export const submitPlanSchema = {
     skills: {
       type: "object",
       description:
-        "Optional, when the repository has its own skills: for each stage (or review), the repository skills its agents must load for this request, by name from the repository context. The hub makes those agents load them before it accepts their work, so name only the skills that apply.",
+        "Optional, when the repository (or a related repository) has its own skills: for each stage (or review), the repository skills its agents must load for this request, by name from the repository context. The hub makes those agents load them before it accepts their work, so name only the skills that apply.",
       properties: {
         design: { type: "array", items: { type: "string" } },
         coding: { type: "array", items: { type: "string" } },
@@ -220,6 +220,12 @@ export const submitPlanSchema = {
         document: { type: "array", items: { type: "string" } },
         review: { type: "array", items: { type: "string" } },
       },
+    },
+    related_repos: {
+      type: "array",
+      description:
+        "Optional: other repositories registered in the hub (by name, from \"Other repositories in the hub\" in your prompt) that the request concerns besides the task's own - its work reads, ports or follows their code. Every sub-agent can then read them and load their skills. Omit it when the request concerns only the task's repository.",
+      items: { type: "string" },
     },
   },
   required: ["stages", "rationale", "instructions", "briefing"],

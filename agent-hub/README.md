@@ -114,7 +114,9 @@ flowchart LR
    rationale, an assignment for each stage's team (scope, acceptance criteria, the exact test commands)
    and a **briefing** on the repository (relevant modules and files, conventions, verified build/test
    commands, pitfalls). The hub creates the corresponding sub-agents and gives each the briefing and its
-   assignment, so no agent has to rediscover the repository. A request to review an existing change
+   assignment, so no agent has to rediscover the repository. The planner may also name other registered
+   repositories the request concerns (`related_repos`; see [Related repositories](#related-repositories)).
+   A request to review an existing change
    gets the `review` team instead, on its own, and goes there directly (without planning) when it names
    the pull request or branch and asks for nothing else (see [Code review](#code-review-two-reviewers-then-you-publish)).
    If the planner does not submit a plan, the hub derives the stages from keywords in the request (a
@@ -131,7 +133,10 @@ flowchart LR
    listed in each agent's first prompt. Every agent follows the
    [custom agent profile for its role](#repository-agents-and-instructions) and gets the repository
    skills, and the agents that write, review or test code also get the hub's
-   [best-practice skills](#best-practice-skills) for the technologies their work touches. See the
+   [best-practice skills](#best-practice-skills) for the technologies their work touches. When the
+   request names another registered repository (by its folder, its remote or a distinctive name), or the
+   planner names one, the agents can also read that repository and load its skills - see
+   [Related repositories](#related-repositories). See the
    **Context** tab of a task.
 2. **Author turn**: the coder (round 1), the comment resolver (rounds with open code comments), the
    designer or the technical writer works on its own branch and finishes by calling the `submit_work`
@@ -279,6 +284,11 @@ to think something through.
     - `history.md`: the task's timeline and the manager's messages.
   - Picking a task for a new chat also picks its repository as the workspace. There, the agent can also
     look at the task's branch with read-only git.
+  - When the task's repository is not the chat's workspace, or the task has
+    [related repositories](#related-repositories), the agent is told where they are, can load their
+    skills, and reads their instruction files and skill folders without asking (their other files, as
+    any file outside the workspace). Picking a task of other repositories opens the chat's session again,
+    resumed, with their skills.
   - Pick **No task** to stop. An agent that had the task is then told to answer without it, and is told
     the same if the task is deleted. An answer in progress keeps the material it was given until it ends.
 - **Approvals** appear in the conversation as cards: the file and its diff, or the command, with what the
@@ -775,9 +785,47 @@ The **Context** tab of a task shows:
 - every custom agent, with the roles that use it or why none does;
 - the scope of each instruction file;
 - the prompt files and the setup steps;
-- where the coding standards are, and the checks.
+- where the coding standards are, and the checks;
+- the related repositories, with their guidance.
 
 Each agent card shows the profile its agent follows.
+
+### Related repositories
+
+A task may concern other repositories registered in the hub besides its own - porting code from one,
+calling its API, following its conventions. The hub relates a registered repository to the task when:
+
+- the request names it - its title, description, change requests or the reviewed pull request's
+  description:
+  - by its folder or a path inside it, in either slash style;
+  - by its remote (`https://github.com/acme/tools`, `git@github.com:acme/tools.git`, or `acme/tools`
+    on its own);
+  - by its name or folder name, as a whole word, when the name is distinctive: several words
+    (`Compute-IaaS-VMAgent`, `WindowsVMAgent`) or digits. A one-word name counts only next to "repo" or
+    "repository" ("the tools repo"), and a name several repositories share never does;
+- or the manager's planner names it in its plan (`related_repos`) from the list of the other registered
+  repositories it is shown, also when it re-plans for a change request. An unknown name goes back to it.
+
+A task has at most five. On each run the hub reads the guidance of each one as its checkout has it (the
+branch and commit it is on): instruction files, guides, design docs, skills, custom agents, prompt files
+and its stack. Then every agent of the task:
+
+- may read the related repository (view, grep and glob; its folder comes from the hub's registry), and
+  still writes only in its own worktree;
+- gets a **Related repository** section in its instructions: why the task concerns it, where it is, and
+  its guidance, to follow where its work uses that repository's code. Its instruction files are listed,
+  not loaded: they are written for that repository's code, and its path-specific ones would otherwise
+  apply to the task's files too;
+- can load its skills with the skill tool. They come after the task repository's and the hub's skills,
+  so a related skill never replaces one of theirs: a related skill whose name is already taken is read
+  from its `SKILL.md` instead;
+- must load the related skills the request names (by the same rule as the repository's own skills) or
+  the manager chose for its team (`skills` may name them). The hub checks that, as for the repository's
+  skills.
+
+The timeline records each related repository and why the task concerns it, the **Context** tab lists
+them with their guidance, and the agent cards mark a related repository's skills with its name. A chat
+about such a task gets them too (see [Live chat](#live-chat)).
 
 ## Best-practice skills
 
@@ -944,9 +992,11 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
   rejected and git is limited to read-only subcommands (plus `submodule`/`lfs` to fetch test content).
 - **Authors** may write only inside their own worktree. `git push`, branch switching (`checkout <branch>`,
   `switch`), `rebase`, `reset --hard`, worktree/remote changes and global git config are rejected.
-  Reads outside the worktree and persistent memory are denied. Each agent may still use its own
-  session scratch folder under `<copilot home>/session-state` (for example for plans) and read the
-  skill folders it was given. Only the hub itself pushes, and only finished task branches, never forced.
+  Reads outside the worktree and persistent memory are denied, except the task's
+  [related repositories](#related-repositories), which every agent of the task may read. Each agent may
+  still use its own session scratch folder under `<copilot home>/session-state` (for example for plans)
+  and read the skill folders it was given. Only the hub itself pushes, and only finished task branches,
+  never forced.
 - **Machine-wide installs and settings** are rejected for authors and the test executor, since other
   tasks share them: global npm/pnpm/yarn installs, `dotnet tool install -g`, `pip install --user`,
   system package managers (winget, choco, scoop, apt, brew, ...), `msiexec`, `setx` and
@@ -961,7 +1011,8 @@ store. After a successful sign-in the hub restarts its runtime to load the new c
   the repository's files (without git history), the hub's skills and agent prompts and its own session
   folder. The task data it sees is the hub's sanitized evidence.
 - **Live chats** work in the folder you pick, which is your own checkout.
-  - Reads in it are free, and so are reads of the material of the chat's task (in the chat's own folder).
+  - Reads in it are free, and so are reads of the material of the chat's task (in the chat's own folder)
+    and of the instruction files and skill folders of the task's other repositories.
   - Every file change and every command that can change something waits for your approval, unless you
     allowed all edits or commands for the chat. Pushes, discarded changes, rewritten history, recursive
     deletes, machine-wide installs and commands that use files outside the workspace are asked each time

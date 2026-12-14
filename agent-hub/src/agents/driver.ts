@@ -50,6 +50,8 @@ export interface PlanSubmissionInput {
   briefing?: string;
   /** Repository skills each stage's agents must load (a code review's are on `review`). */
   skills?: Partial<Record<StageKind, string[]>>;
+  /** Other registered repositories the request concerns (their ids; the tool takes their names as `related_repos`). */
+  relatedRepos?: string[];
   /** A code review of an existing change instead of stages (`stages` is then empty). */
   review?: PlannedReview;
 }

@@ -869,6 +869,9 @@ details > summary {
   border-style: dashed;
   border-color: color-mix(in srgb, var(--warning) 55%, var(--border-muted));
 }
+.skill-chip .skill-repo {
+  opacity: 0.75;
+}
 .profile-chip {
   display: inline-block;
   margin: 0 4px 2px 0;

@@ -186,16 +186,25 @@ const retroTabLabel = (task) =>
 /** The to-do is still on the list (a proposal's to-do can be deleted there). */
 const onTodoList = (id) => state.todos.some((todo) => todo.id === id);
 
-/** A skill an agent was asked to load (required: a repository skill its task requires), marked once it loaded it. */
-function skillChip(name, loaded, required) {
+/**
+ * A skill an agent was asked to load (required: a repository skill its task requires), marked once it loaded it;
+ * `repo`: the related repository it comes from.
+ */
+function skillChip(name, loaded, required, repo) {
+  const from = repo ? ` (from the related repository ${repo})` : "";
   const title = required
     ? loaded
-      ? "Repository skill this task requires: loaded"
-      : "Repository skill this task requires: not loaded yet"
+      ? `Repository skill this task requires${from}: loaded`
+      : `Repository skill this task requires${from}: not loaded yet`
     : loaded
-      ? "Loaded"
+      ? `Loaded${from}`
       : "The agent is asked to load it";
-  return h("span", { class: `skill-chip${loaded ? " loaded" : ""}${required ? " required" : ""}`, title }, loaded ? `✓ ${name}` : name);
+  return h(
+    "span",
+    { class: `skill-chip${loaded ? " loaded" : ""}${required ? " required" : ""}`, title },
+    loaded ? `✓ ${name}` : name,
+    repo ? h("span", { class: "skill-repo" }, ` · ${repo}`) : null,
+  );
 }
 const EVENT_ICONS = {
   status: "●",
@@ -1423,8 +1432,8 @@ export function taskDetailView(root, { params }) {
                 ? h(
                     "dd",
                     { class: "small" },
-                    repoSkills.map((skill) => skillChip(skill, loadedSkills.has(skill), true)),
-                    otherSkills.map((skill) => skillChip(skill, true, false)),
+                    repoSkills.map((skill) => skillChip(skill, loadedSkills.has(skill), true, agent?.relatedSkills?.[skill])),
+                    otherSkills.map((skill) => skillChip(skill, true, false, agent?.relatedSkills?.[skill])),
                   )
                 : null,
               profiles.length ? h("dt", {}, "Profile") : null,
@@ -2013,6 +2022,7 @@ export function taskDetailView(root, { params }) {
               )
             : h("p", { class: "muted small" }, "None found."),
         ),
+        relatedSection(context.related),
         h(
           "div",
           { class: "context-section" },
@@ -2054,6 +2064,58 @@ export function taskDetailView(root, { params }) {
             : null,
         ),
         hubSkills,
+      ),
+    );
+  }
+
+  /** The other registered repositories the task concerns, and the guidance its agents may use from each. */
+  function relatedSection(related) {
+    // A task loaded from another hub (Data sync) may carry anything here: lists are lists, or empty.
+    const items = (value) => (Array.isArray(value) ? value : []);
+    const text = (value) => (typeof value === "string" ? value : "");
+    const repos = items(related).filter((repo) => repo && typeof repo === "object");
+    if (!repos.length) return null;
+    const list = (values, max = 8) => `${values.slice(0, max).join(", ")}${values.length > max ? `, … (${values.length - max} more)` : ""}`;
+    return h(
+      "div",
+      { class: "context-section" },
+      h("h3", {}, "Related repositories ", h("span", { class: "count" }, String(repos.length))),
+      h(
+        "p",
+        { class: "muted small" },
+        "Other registered repositories the task concerns: the request names them (by name, folder or remote), or the manager named them while planning. Every agent may read them and load their skills - a skill whose name the task's repository or the hub already uses is read from its file instead - and must load the ones the request names or the manager chose. Their instruction files are listed for the agents to read where the work uses that repository's code; the agents change only the task's repository.",
+      ),
+      h(
+        "ul",
+        { class: "context-list" },
+        repos.map((repo) => {
+          const other = repo.context && typeof repo.context === "object" ? repo.context : {};
+          const instructions = items(other.instructions).map(text).filter(Boolean);
+          const skills = items(other.skills).filter((skill) => skill && typeof skill === "object" && text(skill.name));
+          const more = [
+            items(other.guides).length ? `${items(other.guides).length} guide(s)` : "",
+            items(other.designDocs).length ? `${items(other.designDocs).length} design doc(s)` : "",
+            items(other.agents).length ? `custom agents: ${list(items(other.agents).map((agent) => text(agent?.name)).filter(Boolean))}` : "",
+            items(other.stack).length ? `stack: ${items(other.stack).map(text).filter(Boolean).join(", ")}` : "",
+          ].filter(Boolean);
+          return h(
+            "li",
+            {},
+            h("span", { class: "profile-chip" }, text(repo.name) || text(repo.repoId)),
+            " ",
+            h(
+              "span",
+              { class: "muted small" },
+              `${repo.reason === "manager" ? "named by the manager" : `named in the request${text(repo.match) ? ` as “${text(repo.match)}”` : ""}`} · ${text(repo.ref) ? `${text(repo.ref)} at ` : ""}${shortSha(text(repo.sha))}`,
+            ),
+            instructions.length ? h("div", { class: "small" }, "Instruction files: ", h("span", { class: "mono" }, list(instructions))) : null,
+            skills.length
+              ? h("div", { class: "small" }, "Skills: ", skills.map((skill) => h("span", { class: "skill-chip", title: text(skill.description) || text(skill.path) }, text(skill.name))))
+              : null,
+            more.length ? h("div", { class: "muted small" }, more.join(" · ")) : null,
+            !instructions.length && !skills.length && !more.length ? h("div", { class: "muted small" }, "No guidance of its own; the agents read its code.") : null,
+          );
+        }),
       ),
     );
   }

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { evaluateChatPermission, type ChatPermissionRequest } from "./agents/policy.ts";
 import type { Bus } from "./bus.ts";
-import { skillRootsIn, type HubSkills } from "./context.ts";
+import { instructionFilesIn, MAX_RELATED_REPOS, skillRootsIn, type HubSkills } from "./context.ts";
 import { isInside } from "./git.ts";
 import type { Store } from "./store.ts";
 import { buildTaskMaterial, materialVersion, type MaterialFile, type TaskMaterial } from "./taskContext.ts";
@@ -113,6 +113,22 @@ const ACCESS_CHANGED: Record<ChatAccess, string> = {
 interface OpenSession {
   session: ChatSession;
   idleTimer: NodeJS.Timeout | null;
+  /** The skill folders it was opened with: it opens again when the chat's task needs others. */
+  skillDirectories: string[];
+  /** The chat task's repositories besides the chat's own, as they were when it opened. */
+  taskRepos: TaskRepo[];
+}
+
+/**
+ * A repository of the chat's task that is not the chat's workspace - the task's own, or one the task is related to -
+ * with the guidance the agent may read without asking: its instruction files and skill folders, found on disk.
+ */
+interface TaskRepo {
+  name: string;
+  folder: string;
+  related: boolean;
+  instructions: string[];
+  skillRoots: string[];
 }
 
 /** The material of a chat's task, as last written to the chat's `task` folder. */
@@ -463,7 +479,7 @@ export class ChatService {
         // The task's overview comes with the first message of each session, and again whenever it changed. An agent that
         // was given a task the chat no longer has (the user took it away, or the hub deleted it) hears so once.
         const changed = task && (known?.taskId !== task.material.taskId || known.overviewHash !== task.overviewHash);
-        const context = task && changed ? taskContextBlock(chat, task.material, this.taskFolder(chat.id)) : null;
+        const context = task && changed ? taskContextBlock(chat, task.material, this.taskFolder(chat.id), this.sessions.get(chat.id)?.taskRepos ?? []) : null;
         const dropped = !task && known && known.taskId !== chat.task?.id ? droppedTaskNote(known, !this.options.store.getTask(known.taskId)) : null;
         const notes = [...(this.notes.get(chat.id) ?? []), ...(dropped ? [dropped] : [])];
         const prompt = [
@@ -556,31 +572,61 @@ export class ChatService {
 
   /** The chat's open session: resumed after the hub restarted, else new. */
   private session(chat: Chat): Promise<ChatSession> {
+    const repos = this.taskRepos(chat);
     const open = this.sessions.get(chat.id);
-    if (open) {
+    if (open && sameItems(open.skillDirectories, this.skillDirectoriesFor(chat, repos))) {
+      open.taskRepos = repos;
       if (open.idleTimer) clearTimeout(open.idleTimer);
       open.idleTimer = null;
       return Promise.resolve(open.session);
     }
+    if (open) {
+      // The chat's task is of other repositories now: the session opens again (resumed) with their skills.
+      this.forget(chat.id);
+      void withTimeout(open.session.dispose(), this.runtimeCallMs);
+    }
     let opening = this.opening.get(chat.id);
     if (!opening) {
-      opening = this.openSession(chat).finally(() => this.opening.delete(chat.id));
+      opening = this.openSession(chat, repos).finally(() => this.opening.delete(chat.id));
       this.opening.set(chat.id, opening);
     }
     return opening;
   }
 
-  private async openSession(chat: Chat): Promise<ChatSession> {
+  /** The repository's own skills first, then the hub's, then those of the chat task's other repositories (the runtime takes the first skill of a name). */
+  private skillDirectoriesFor(chat: Chat, repos: readonly TaskRepo[]): string[] {
+    const hubSkills = this.options.hubSkills;
+    return [...(chat.repoId ? skillRootsIn(chat.workspace) : []), ...(hubSkills?.dir ? [hubSkills.dir] : []), ...repos.flatMap((repo) => repo.skillRoots)];
+  }
+
+  /**
+   * The repositories of the chat's task besides the chat's workspace: the task's own and its related repositories, as
+   * the hub's registry has them (their guidance is read from disk, never from the task's record).
+   */
+  private taskRepos(chat: Chat): TaskRepo[] {
+    const task = chat.task ? this.options.store.getTask(chat.task.id) : undefined;
+    if (!task) return [];
+    const ids = [...new Set([task.repoId, ...(task.context?.related ?? []).map((related) => related.repoId)])].slice(0, 1 + MAX_RELATED_REPOS);
+    const repos: TaskRepo[] = [];
+    for (const id of ids) {
+      const repo = id === chat.repoId ? undefined : this.options.store.getRepo(id);
+      if (!repo || !isDirectory(repo.path)) continue;
+      repos.push({ name: repo.name, folder: repo.path, related: id !== task.repoId, instructions: instructionFilesIn(repo.path), skillRoots: skillRootsIn(repo.path) });
+    }
+    return repos;
+  }
+
+  private async openSession(chat: Chat, repos: TaskRepo[]): Promise<ChatSession> {
     const { backend, hubSkills } = this.options;
     const model = chat.model;
+    const skillDirectories = this.skillDirectoriesFor(chat, repos);
     const spec = (resume: boolean): ChatSessionSpec => ({
       sessionId: chat.sessionId,
       name: `Chat: ${chat.title}`,
       model,
       workingDirectory: chat.workspace,
       systemPrompt: chatSystemPrompt(chat),
-      // The repository's own skills first, then the hub's.
-      skillDirectories: [...(chat.repoId ? skillRootsIn(chat.workspace) : []), ...(hubSkills?.dir ? [hubSkills.dir] : [])],
+      skillDirectories,
       disabledSkills: (hubSkills?.skills ?? []).map((skill) => skill.name).filter((name) => !isChatSkill(name)),
       resume,
       onEvent: (event) => this.onEvent(chat.id, event),
@@ -607,7 +653,7 @@ export class ChatService {
       await session.dispose().catch(() => undefined);
       throw new Error("The chat was deleted");
     }
-    this.sessions.set(chat.id, { session, idleTimer: null });
+    this.sessions.set(chat.id, { session, idleTimer: null, skillDirectories, taskRepos: repos });
     // The user switched the model while the session was opening.
     if (chat.model !== model) {
       try {
@@ -708,9 +754,13 @@ export class ChatService {
       privateWorkspace: !chat.repoId,
       allowed: chat.allowed,
       scratchRoots: this.options.scratchRoots,
-      // The hub's skills, and the chat's task material (which an answer may still read after the user changed the
-      // task), may be read without asking (never written).
-      readRoots: [...(this.options.hubSkills?.dir ? [this.options.hubSkills.dir] : []), this.taskFolder(chat.id)],
+      // The hub's skills, the chat's task material (which an answer may still read after the user changed the task),
+      // and the instruction files and skills of the task's other repositories may be read without asking (never written).
+      readRoots: [
+        ...(this.options.hubSkills?.dir ? [this.options.hubSkills.dir] : []),
+        this.taskFolder(chat.id),
+        ...(this.sessions.get(chatId)?.taskRepos ?? []).flatMap((repo) => [...repo.instructions, ...repo.skillRoots]),
+      ],
     });
     if (verdict.kind === "approve") return Promise.resolve({ kind: "approve-once" });
     if (verdict.kind === "reject") return Promise.resolve({ kind: "reject", feedback: verdict.feedback });
@@ -893,22 +943,36 @@ function withRecap(chat: Chat, text: string): string {
 
 /**
  * What the agent gets of the chat's task with a message: where the task's material is, what each file holds, how to
- * see the task's code when its repository is the chat's workspace, and the task's overview.
+ * see the task's code when its repository is the chat's workspace (where its other repositories are, otherwise), and
+ * the task's overview.
  */
-function taskContextBlock(chat: Chat, material: TaskMaterial, folder: string): string {
+function taskContextBlock(chat: Chat, material: TaskMaterial, folder: string, repos: readonly TaskRepo[]): string {
   const code = material.code;
   const base = code?.base.slice(0, 10);
   const inWorkspace = code && chat.repoId === material.repoId
     ? `The task's repository is your working directory: the task's work is on \`${code.head}\` (base commit ${base}). Look at it with read-only git, e.g. \`git diff ${base}..${code.head}\`, \`git log ${base}..${code.head}\` or \`git show ${code.head}:<path>\`, whatever your working copy has checked out. `
     : "";
+  const elsewhere = repos.map((repo) => {
+    const guidance = [
+      repo.instructions.length ? `read its instruction files ${repo.instructions.map((file) => `\`${path.relative(repo.folder, file).replace(/\\/g, "/")}\``).join(", ")}` : "",
+      repo.skillRoots.length ? "load its skills with the skill tool" : "",
+    ].filter(Boolean);
+    const work = !repo.related && code ? ` The task's work is on \`${code.head}\` there (base commit ${base}).` : "";
+    return `The task's ${repo.related ? "related " : ""}repository ${repo.name} is at ${repo.folder}, not your working directory.${work}${guidance.length ? ` Its guidance applies to its code: you can ${guidance.join(" and ")}, without approval.` : ""} `;
+  });
   return [
     `[Task context from Agent Hub: The user picked task ${material.taskId} of the hub as the context of this chat: answer their questions based on this task. The overview below replaces any earlier task context. The task's full material is in ${folder}, which you can read without approval:`,
     ...material.files.map((file) => `- ${file.path}: ${file.about}`),
-    `${inWorkspace}Read the files you need before you answer about details, and say so when the material does not cover something.]`,
+    `${inWorkspace}${elsewhere.join("")}Read the files you need before you answer about details, and say so when the material does not cover something.]`,
     "<task-overview>",
     material.overview,
     "</task-overview>",
   ].join("\n");
+}
+
+/** The same items in the same order. */
+function sameItems(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((item, index) => item === right[index]);
 }
 
 /** What an agent that was given a task the chat no longer has is told: the user took the task away, or the hub deleted it. */

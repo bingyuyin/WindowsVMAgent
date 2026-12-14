@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { TurnTimeoutError } from "../src/agents/driver.ts";
+import { evaluatePermission } from "../src/agents/policy.ts";
 import { discoverContext, loadHubSkills } from "../src/context.ts";
 import type { ChatService } from "../src/chat.ts";
 import type { CopilotService } from "../src/copilot/service.ts";
@@ -32,6 +33,7 @@ import {
   invokeSkill,
   loadSkill,
   PASSING_UNIT_TESTS,
+  registerRepo,
   steps,
   submitReview,
   submitChangePlan,
@@ -44,6 +46,9 @@ import {
   writeFile,
   type Step,
 } from "./helpers.ts";
+
+/** A text as a regular expression that matches it literally. */
+const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 describe("coding workflow", () => {
   test("coder, reviewer and comment resolver each work on their own branch / place", async () => {
@@ -1061,6 +1066,127 @@ describe("repository context", () => {
         "Coder still did not load the repository skill release-notes; accepted its submission anyway.",
         "Code reviewer submitted without loading the repository skill release-notes; sent it back to load it first.",
       ]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  const VM_AGENT = {
+    "AGENTS.md": "# VM agent rules\n",
+    ".github/skills/vm-retry/SKILL.md": "---\nname: vm-retry\ndescription: How the VM agent retries calls\n---\nBack off exponentially.\n",
+    ".github/skills/release-notes/SKILL.md": "---\nname: release-notes\ndescription: The VM agent's release notes\n---\nBody\n",
+  };
+
+  test("a task whose request names another registered repository: its agents read it and load its skills, and must load the ones the request names", async () => {
+    let other = "";
+    const otherSkill = () => path.join(other, ".github", "skills", "vm-retry", "SKILL.md");
+    const h = createHarness(
+      {
+        coder: [
+          steps(
+            writeFile("retry.js", "export const retries = 3;\n"),
+            async (spec) => {
+              await assert.rejects(
+                Promise.resolve(submitWork("ported")(spec, "")),
+                new RegExp(`requires the repository skill \`vm-retry\` and you have not loaded it\\. Load it with the skill tool \\(or open \`${literally(otherSkill())}\` with the view tool\\)`),
+              );
+            },
+            (spec, prompt) => viewFile(otherSkill())(spec, prompt),
+            // The related repository's release-notes is shadowed by the task's own: reading it loads nothing the hub tracks.
+            (spec, prompt) => viewFile(path.join(other, ".github", "skills", "release-notes", "SKILL.md"))(spec, prompt),
+            submitWork("ported"),
+          ),
+        ],
+        "code-reviewer": [steps(loadSkill("VM-Retry"), submitReview("approve"))],
+      },
+      { files: { ".github/skills/release-notes/SKILL.md": REPO_SKILLS[".github/skills/release-notes/SKILL.md"] } },
+    );
+    try {
+      other = registerRepo(h, "vm-agent", VM_AGENT);
+      const created = await h.runner.submit({ title: "Retries", description: `Port the VM retry policy from ${other} to retry.js`, kind: "coding", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed", String(task.error));
+      const [related] = task.context?.related ?? [];
+      assert.deepEqual([task.context?.related?.length, related?.repoId, related?.reason, related?.match, related?.ref, related?.sha], [1, "vm-agent", "request", other, "main", git(other, "rev-parse", "HEAD")]);
+      assert.deepEqual(related?.context.instructions, ["AGENTS.md"]);
+      assert.deepEqual(related?.context.skills.map((skill) => skill.name), ["release-notes", "vm-retry"]);
+
+      const [coder] = h.driver.specsFor("coder");
+      assert.deepEqual(coder!.skillDirectories, [path.join(coder!.workingDirectory, ".github/skills"), path.join(other, ".github", "skills")], "after the task's own");
+      assert.deepEqual(coder!.readRoots, [other]);
+      const system = coder!.systemPrompt;
+      assert.match(system, new RegExp(`\\n## Related repository: vm-agent\\n\\nThe task concerns this repository besides its own: the request names it \\(as “${literally(other)}”\\)\\. It is the user's checkout at \`${literally(other)}\` \\(branch \`main\`, commit [0-9a-f]{10}\\)\\.`));
+      assert.match(system, /\n- Instruction files \(not loaded for you, as they are written for its code; read the ones that apply\): `AGENTS\.md`\n/);
+      assert.match(system, /\n  - `vm-retry` - How the VM agent retries calls(\n|$)/);
+      assert.match(system, new RegExp(`\\n  - \`release-notes\` - The VM agent's release notes \\(another skill has this name here: read \`${literally(path.join(other, ".github", "skills", "release-notes", "SKILL.md"))}\` with the view tool instead\\)`));
+      assert.match(system, new RegExp(`- Repository skill for this task: load \`vm-retry\` \\(from the related repository vm-agent\\) with the skill tool before you start \\(or open \`${literally(otherSkill())}\` with the view tool\\)`));
+      // Its agents may read the related repository, never write to it.
+      const ask = (request: { kind: string; path?: string; fileName?: string }) =>
+        evaluatePermission(request, { readOnly: false, workingDirectory: coder!.workingDirectory, readRoots: [...coder!.skillDirectories, ...(coder!.readRoots ?? [])] });
+      assert.deepEqual(ask({ kind: "read", path: path.join(other, "src", "retry.rs") }), { kind: "approve-once" });
+      assert.equal(ask({ kind: "write", fileName: path.join(other, "src", "retry.rs") }).kind, "reject");
+
+      const agentOf = (role: string) => task.agents?.find((agent) => agent.role === role);
+      assert.deepEqual([agentOf("coder")?.repoSkills, agentOf("coder")?.loadedSkills, agentOf("coder")?.relatedSkills], [["vm-retry"], ["vm-retry"], { "vm-retry": "vm-agent" }], "reading its SKILL.md loads it");
+      assert.deepEqual([agentOf("code-reviewer")?.loadedSkills, agentOf("code-reviewer")?.relatedSkills], [["vm-retry"], { "vm-retry": "vm-agent" }]);
+      const events = await h.store.readEvents(task.id);
+      assert.ok(events.some((event) => event.text === `Related repository vm-agent: the request names it (as “${other}”); 1 instruction file(s) · 2 repo skill(s)`));
+      assert.ok(h.store.recentComm({ taskId: task.id }).some((comm) => comm.to === "coder" && comm.kind === "spawn" && /; may read the related repository vm-agent and load its skills/.test(comm.text)));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("the manager names a related repository the request does not: the agents it starts from then on get it", async () => {
+    const plan = { stages: ["coding"], rationale: "A code change", instructions: { coding: "Make the client retry" }, briefing: "client.js calls the VM agent" };
+    let other = "";
+    let infra = "";
+    const h = createHarness({
+      planner: [
+        async (spec, prompt) => {
+          if (spec.submit.kind !== "plan") throw new Error("the planner submits plans");
+          assert.match(prompt, new RegExp(`\\n## Other repositories in the hub\\n\\nBesides the task's repository, the user registered these repositories in the hub:\\n- \`vm-agent\` at \`${literally(other)}\`\\n- \`infra-tools\` at `));
+          await assert.rejects(Promise.resolve(spec.submit.onSubmit({ ...plan, related_repos: ["infra"] } as never)), /related_repos: 'infra' is not one of the other repositories registered in the hub \(vm-agent, infra-tools\)/);
+          await spec.submit.onSubmit({ ...plan, related_repos: ["VM-Agent"], skills: { coding: ["vm-retry"] } } as never);
+        },
+        // Re-planning for a change request, the manager relates one more.
+        async (spec, prompt) => {
+          if (spec.submit.kind !== "plan") throw new Error("the planner submits plans");
+          assert.match(prompt, /\n## Other repositories in the hub\n\nBesides the task's repository, the user registered these repositories in the hub:\n- `infra-tools` at [^\n]+\nWhen the request concerns/, "not the ones the task has");
+          await spec.submit.onSubmit({ stages: ["coding"], change_stage: "coding", rationale: "Log the retries", instructions: {}, related_repos: ["infra-tools"] } as never);
+        },
+      ],
+      coder: [steps(loadSkill("vm-retry"), writeFile("client.js", "// retries\n"), submitWork("Retries"))],
+      resolver: [steps(loadSkill("vm-retry"), writeFile("client.js", "// retries, logged\n"), submitWork("Logs each retry", [{ comment_id: "U1", status: "addressed", note: "Logged" }]))],
+      "code-reviewer": [steps(loadSkill("vm-retry"), submitReview("approve")), steps(loadSkill("vm-retry"), submitReview("approve"))],
+    });
+    try {
+      other = registerRepo(h, "vm-agent", VM_AGENT);
+      infra = registerRepo(h, "infra-tools", { "README.md": "# Infra tools\n" });
+      const created = await h.runner.submit({ description: "Make the client retry like the service does", kind: "auto", repoId: "sample" });
+      await h.runner.idle();
+      const task = h.store.getTask(created.id)!;
+      assert.equal(task.status, "completed", String(task.error));
+      assert.deepEqual([task.plan?.relatedRepos, task.plan?.skills], [["vm-agent"], { coding: ["vm-retry"] }]);
+      assert.deepEqual(task.context?.related?.map((related) => [related.repoId, related.reason]), [["vm-agent", "manager"]]);
+      assert.equal(h.driver.specsFor("planner")[0]!.readRoots, undefined, "the planner started before");
+      const [coder] = h.driver.specsFor("coder");
+      assert.deepEqual(coder!.readRoots, [other]);
+      assert.match(coder!.systemPrompt, /\n## Related repository: vm-agent\n\nThe task concerns this repository besides its own: the manager named it\./);
+      assert.deepEqual(task.agents?.find((agent) => agent.role === "coder")?.loadedSkills, ["vm-retry"]);
+      const events = await h.store.readEvents(task.id);
+      assert.ok(events.some((event) => event.text === "Related repository vm-agent: the manager named it; 1 instruction file(s) · 2 repo skill(s)"));
+
+      // The task runs again for a change request: the manager's choice is kept (read afresh), and its re-plan adds one.
+      h.runner.requestChanges(task.id, { request: "Log each retry" });
+      await h.runner.idle();
+      assert.equal(task.status, "completed", String(task.error));
+      assert.deepEqual(task.plan?.relatedRepos, ["vm-agent", "infra-tools"]);
+      assert.deepEqual(task.context?.related?.map((related) => [related.repoId, related.reason]), [["vm-agent", "manager"], ["infra-tools", "manager"]]);
+      assert.deepEqual(h.driver.specsFor("resolver")[0]!.readRoots, [other, infra]);
+      const again = (await h.store.readEvents(task.id)).filter((event) => event.text.startsWith("Related repository vm-agent: the manager named it"));
+      assert.equal(again.length, 2);
     } finally {
       h.cleanup();
     }

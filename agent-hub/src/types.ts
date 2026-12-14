@@ -636,12 +636,14 @@ export interface AgentInfo {
   /** Hub best-practice skills the agent was asked to load: its role's plus those for the repository's technologies. */
   skills?: string[];
   /**
-   * Repository skills the agent must load for this task: the manager's choice for its stage, those the request names
-   * and those its profile uses. The hub sends back a submission made without them once.
+   * Repository skills the agent must load for this task (also a related repository's): the manager's choice for its
+   * stage, those the request names and those its profile uses. The hub sends back a submission made without them once.
    */
   repoSkills?: string[];
   /** Skills the agent loaded in its current session (with the skill tool, or by reading the skill's SKILL.md). */
   loadedSkills?: string[];
+  /** The skills among `repoSkills` and `loadedSkills` that belong to a related repository: skill name → that repository's name. */
+  relatedSkills?: Record<string, string>;
   /** The repository's custom agent profiles the agent follows (its role's, from .github/agents or .claude/agents). */
   profiles?: Array<{ name: string; path: string }>;
   /** How often the manager had to recover this agent (interrupted or restarted a stuck or failed turn). */
@@ -754,7 +756,29 @@ export interface RepoContext {
   setupSteps?: string;
   /** Where the repository keeps its coding standards (absent for tasks whose context was discovered before it was). */
   standards?: CodingStandards;
+  /** Other registered repositories the task concerns, with their guidance (absent when there are none). */
+  related?: RelatedRepo[];
   discoveredAt: string;
+}
+
+/** Why a task concerns another registered repository: its request names it, or the manager's planner named it. */
+export type RelatedRepoReason = "request" | "manager";
+
+/**
+ * Another repository registered in the hub that a task concerns besides its own, and the guidance the hub found there.
+ * The task's agents may read it and load its skills; they change only the task's repository.
+ */
+export interface RelatedRepo {
+  /** Its id in the hub. Its folder comes from the hub's registry when an agent starts, never from the task. */
+  repoId: string;
+  name: string;
+  reason: RelatedRepoReason;
+  /** The words of the request that name it: its name, folder or remote. */
+  match?: string;
+  /** The branch its checkout was on, and the commit the guidance was read at. */
+  ref?: string;
+  sha: string;
+  context: RepoContext;
 }
 
 /** The manager's plan for an Auto task: which stages (and so which sub-agents) to run, and their assignments. */
@@ -765,8 +789,10 @@ export interface TaskPlan {
   instructions: Partial<Record<StageKind, string>>;
   /** What the manager learned about the repository while planning; every sub-agent starts with it. */
   briefing?: string;
-  /** Repository skills each stage's agents must load for this request (names from `RepoContext.skills`). */
+  /** Repository skills each stage's agents must load for this request (names from `RepoContext.skills`, or a related repository's). */
   skills?: Partial<Record<StageKind, string[]>>;
+  /** Other registered repositories the manager found the request concerns (their ids; see {@link RelatedRepo}). */
+  relatedRepos?: string[];
   /** The request is to review an existing change: the manager assigned the two code reviewers instead of stages. */
   review?: PlannedReview;
   /** The manager assigned the team itself, without its planner: the request names the change to review and asks for nothing else. */

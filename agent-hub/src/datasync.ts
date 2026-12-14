@@ -8,7 +8,7 @@ import { git, gitBuffer, identityArgs, type GitResult } from "./git.ts";
 import { branchWebUrl, parseRemote, primaryRemote, remoteLocation, sanitizeRemoteUrl, type RemoteDetails } from "./remote.ts";
 import { isArtifactName, type Store } from "./store.ts";
 import type { TodoService } from "./todos.ts";
-import { ACTIVE_STATUSES, TASK_KINDS, type CommEntry, type Repo, type Task, type TaskStatus, type Todo } from "./types.ts";
+import { ACTIVE_STATUSES, TASK_KINDS, type CommEntry, type RelatedRepo, type Repo, type Task, type TaskStatus, type Todo } from "./types.ts";
 import { HttpError, nowIso, randomId, slugify } from "./util.ts";
 import type { TaskRunner } from "./workflow/runner.ts";
 import { summarizeTask } from "./workflow/summary.ts";
@@ -478,6 +478,7 @@ export function planLoad(snapshot: Snapshot, local: LocalState, options: { keepL
     setSyncId(task, identityOf(record));
     task.repoId = repoOf(task.repoId);
     task.repoName = local.repos.find((repo) => repo.id === task.repoId)?.name ?? task.repoName;
+    relateHere(task, (id) => repoIds.get(id), local.repos);
     const todoId = task.todoId ? todos.ids.get(task.todoId) : undefined;
     if (todoId) task.todoId = todoId;
     else delete task.todoId;
@@ -666,6 +667,32 @@ function highestSeq(timeline: Buffer): number {
     }
   }
   return highest;
+}
+
+/**
+ * Points a loaded task's related repositories (the manager's choice and those its context records) at the repositories
+ * here. One with no counterpart here is dropped: the id the branch's hub gave it may be another repository's here.
+ */
+function relateHere(task: Task, localId: (id: string) => string | undefined, local: readonly Repo[]): void {
+  const here = (id: unknown) => {
+    const mapped = typeof id === "string" ? localId(id) : undefined;
+    return mapped && mapped !== task.repoId ? mapped : undefined;
+  };
+  const plan = task.plan as (Task["plan"] & { relatedRepos?: unknown }) | undefined;
+  if (isObject(plan) && plan.relatedRepos !== undefined) {
+    const ids = [...new Set((Array.isArray(plan.relatedRepos) ? plan.relatedRepos : []).map(here).filter((id): id is string => Boolean(id)))];
+    if (ids.length) plan.relatedRepos = ids;
+    else delete plan.relatedRepos;
+  }
+  const context = task.context as (Task["context"] & { related?: unknown }) | undefined;
+  if (isObject(context) && context.related !== undefined) {
+    const related = (Array.isArray(context.related) ? context.related : []).flatMap((item: unknown) => {
+      const id = isObject(item) ? here(item.repoId) : undefined;
+      return id ? [{ ...(item as RelatedRepo), repoId: id, name: local.find((repo) => repo.id === id)?.name ?? String((item as RelatedRepo).name) }] : [];
+    });
+    if (related.length) context.related = related;
+    else delete context.related;
+  }
 }
 
 /** The repository here for each repository of the branch: the same remote, else the same id, else the only one with its name. */

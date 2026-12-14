@@ -741,6 +741,14 @@ describe("change requests re-planned by the manager: the rules", () => {
     assert.deepEqual(task.plan?.skills, { document: ["release-notes"] }, "an empty list clears the stage's skills");
     applyChangePlan(task, [request("U2")], { ...normalizeChangePlan({ ...input, change_stage: "document" }, task) }, at(10));
     assert.deepEqual(task.plan?.skills, { document: ["release-notes"] }, "stages the manager does not name keep theirs");
+
+    // A related repository's skills may be named too; the repositories the manager relates add up.
+    assert.throws(() => normalizeChangePlan({ ...input, skills: { coding: ["vm-retry"] } }, task), /'vm-retry' is not one of the repository's skills/);
+    const related = normalizeChangePlan({ ...input, skills: { coding: ["VM-Retry"] } }, task, ["vm-retry"]);
+    assert.deepEqual(related.skills, { coding: ["vm-retry"] });
+    applyChangePlan(task, [request("U3")], { ...related, relatedRepos: ["vm-agent"] }, at(11));
+    applyChangePlan(task, [request("U4")], { ...related, relatedRepos: ["tools", "vm-agent"] }, at(12));
+    assert.deepEqual(task.plan?.relatedRepos, ["vm-agent", "tools"]);
   });
 });
 

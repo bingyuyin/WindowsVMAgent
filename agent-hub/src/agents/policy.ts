@@ -460,7 +460,7 @@ export interface ChatPolicyContext {
   allowed: { edits: boolean; commands: boolean };
   /** The runtime's session-state folder (plans and other scratch files). */
   scratchRoots?: readonly string[];
-  /** Folders the agent may read without asking (the hub's skills). */
+  /** Folders (or files) the agent may read without asking: the hub's skills, the task's material, the guidance of the task's other repositories. */
   readRoots?: readonly string[];
 }
 
@@ -526,7 +526,7 @@ function chatPermission(request: ChatPermissionRequest, context: ChatPolicyConte
         };
       }
       // Even a command that only reads is the user's call when it reads outside the workspace.
-      const outside = outsideWorkspace(request, options);
+      const outside = outsideWorkspace(request, options, readOnlyCommand);
       const warning = [
         readOnlyCommand ? undefined : chatCommandRisk(request),
         outside.length ? `It uses files outside the workspace: ${outside.slice(0, 3).join(", ")}${outside.length > 3 ? ", …" : ""}.` : undefined,
@@ -1430,9 +1430,13 @@ function shellSegments(request: PermissionRequestLike): string[] {
  * and the paths it names, as the runtime resolved them. A path the shell expands (`~`, variables) that the runtime did
  * not resolve cannot be placed, so it counts as outside.
  */
-function outsideWorkspace(request: ChatPermissionRequest, options: PolicyOptions): string[] {
+/**
+ * The paths a chat's command uses outside its workspace (and its scratch folder). The folders the chat may read
+ * (`readRoots`) count as inside only for a command that only reads: one that may change something there is asked.
+ */
+function outsideWorkspace(request: ChatPermissionRequest, options: PolicyOptions, readsOnly: boolean): string[] {
   const cwd = options.workingDirectory;
-  const usable = (target: string) => isInside(cwd, target) || inScratch(target, options) || inReadRoots(target, options);
+  const usable = (target: string) => isInside(cwd, target) || inScratch(target, options) || (readsOnly && inReadRoots(target, options));
   const outside: string[] = [];
   const base = request.resolvedWorkingDirectory ? path.resolve(cwd, request.resolvedWorkingDirectory) : cwd;
   if (!usable(base)) outside.push(base);

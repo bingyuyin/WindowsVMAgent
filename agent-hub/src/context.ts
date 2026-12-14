@@ -11,6 +11,8 @@ import {
   type ContextPrompt,
   type ContextSkill,
   type InstructionScope,
+  type RelatedRepo,
+  type Repo,
   type RepoContext,
   type StageKind,
   type StandardsSource,
@@ -189,8 +191,8 @@ export function skillsNamedIn(skills: readonly Pick<ContextSkill, "name">[], tex
     .map((skill) => skill.name);
 }
 
-/** What a task asks, for matching skills: the request, its change requests and the change a code review reviews. */
-function requestText(task: Task): string {
+/** What a task asks, for matching skills and repositories: the request, its change requests and the change a code review reviews. */
+export function requestText(task: Task): string {
   const pullRequest = task.review?.target.pullRequest;
   return [
     task.title,
@@ -202,20 +204,238 @@ function requestText(task: Task): string {
   ].join("\n");
 }
 
+/** A repository skill an agent must load: `path` is how the agent opens it - relative to its worktree, or absolute for a related repository's (`repo`). */
+export type RequiredSkill = Pick<ContextSkill, "name" | "path"> & { repo?: string };
+
 /**
  * Repository skills a sub-agent must load for its task: the manager's choice for its stage (or its code review), those
- * the request names, and those the repository's profile for its role uses. The planner chooses them; it has none.
+ * the request names, and those the repository's profile for its role uses - and of the related repositories' skills,
+ * the ones the manager chose or the request names (a name the task's repository uses means its skill). The planner
+ * chooses them; it has none.
  */
-export function requiredRepoSkills(task: Task, role: AgentRole, stage: StageKind | undefined, profileSkills: readonly string[] = []): ContextSkill[] {
+export function requiredRepoSkills(
+  task: Task,
+  role: AgentRole,
+  stage: StageKind | undefined,
+  profileSkills: readonly string[] = [],
+  related: readonly RelatedSkill[] = [],
+): RequiredSkill[] {
   const skills = (task.context?.skills ?? []).filter((skill) => skill.source === "repo");
-  if (role === "planner" || !skills.length) return [];
+  const loadable = related.filter((skill) => !skill.shadowed);
+  if (role === "planner" || (!skills.length && !loadable.length)) return [];
   const chosen = isCodeReviewRole(role) ? (task.plan?.review?.skills ?? []) : stage ? (task.plan?.skills?.[stage] ?? []) : [];
-  const names = new Set([...chosen, ...profileSkills, ...skillsNamedIn(skills, requestText(task))].map((name) => name.toLowerCase()));
-  const required: ContextSkill[] = [];
+  const text = requestText(task);
+  const names = new Set([...chosen, ...profileSkills, ...skillsNamedIn(skills, text)].map((name) => name.toLowerCase()));
+  const required: RequiredSkill[] = [];
   for (const skill of skills) {
     if (names.has(skill.name.toLowerCase()) && !required.some((other) => other.name === skill.name)) required.push(skill);
   }
+  const relatedNames = new Set([...chosen, ...skillsNamedIn(loadable, text)].map((name) => name.toLowerCase()));
+  for (const skill of loadable) {
+    if (relatedNames.has(skill.name.toLowerCase()) && !required.some((other) => other.name.toLowerCase() === skill.name.toLowerCase())) {
+      required.push({ name: skill.name, path: skill.file, repo: skill.repo });
+    }
+  }
   return required;
+}
+
+// ---- Related repositories ------------------------------------------------------------------------
+
+/** At most this many other repositories are related to a task. */
+export const MAX_RELATED_REPOS = 5;
+
+/** What a registered repository is known by: its name, its folder and its remote. */
+export type RepoIdentity = Pick<Repo, "id" | "name" | "path" | "remoteUrl">;
+
+/**
+ * The registered repositories other than `ownId` that a text names, in the order it names them: by folder (the
+ * folder, or a path inside it, in either slash style), by remote (its URL, or `owner/name`), or by name as a whole word
+ * - its registered name, folder name or remote name - when the name is distinctive (several words, as in
+ * `Compute-IaaS-VMAgent` or `WindowsVMAgent`, or digits). A one-word name counts only next to "repo" or "repository"
+ * ("the tools repo"), and a name several repositories share names none of them.
+ */
+export function reposNamedIn(text: string, repos: readonly RepoIdentity[], ownId?: string): Array<{ repo: RepoIdentity; match: string }> {
+  const slashed = text.replace(/\\/g, "/");
+  const lower = slashed.toLowerCase();
+  // Lower-casing keeps the length of nearly every text; when it does not, matches are quoted lower-cased.
+  const source = lower.length === text.length ? text : lower;
+  const found = new Map<string, { repo: RepoIdentity; match: string; at: number }>();
+  const add = (repo: RepoIdentity, at: number, length: number) => {
+    const previous = found.get(repo.id);
+    if (repo.id !== ownId && (!previous || at < previous.at)) found.set(repo.id, { repo, match: source.slice(at, at + length), at });
+  };
+
+  // Folders: the longest registered folder at a place in the text wins (a repository inside another one). Names and
+  // remotes are looked for outside registered folders' paths: `…/WindowsVMAgent/vendor/inner/x.c` names neither more.
+  const folders = repos.map((repo) => ({ repo, key: repo.path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() })).filter(({ key }) => key.length >= 4);
+  const unmasked = lower.split("");
+  for (const { repo, key } of folders) {
+    for (const at of boundedIndexes(lower, key)) {
+      unmasked.fill(" ", at, at + key.length);
+      const nested = folders.some((other) => other.key.length > key.length && other.key.startsWith(`${key}/`) && boundedIndexes(lower.slice(at), other.key).includes(0));
+      if (!nested) add(repo, at, key.length);
+    }
+  }
+  const outside = unmasked.join("");
+  // Remotes: the URL (after its scheme), or `owner/name` on its own - not as part of a longer path. A remote several
+  // registered repositories share (two checkouts of one repository) names none of them, as for names.
+  const remotes = new Map(repos.map((repo) => [repo.id, repo.remoteUrl ? remoteKeys(repo.remoteUrl) : []]));
+  const remoteOwners = new Map<string, number>();
+  for (const keys of remotes.values()) for (const key of new Set(keys)) remoteOwners.set(key, (remoteOwners.get(key) ?? 0) + 1);
+  const unique = (key: string | undefined) => (key && remoteOwners.get(key) === 1 ? key : undefined);
+  for (const repo of repos) {
+    const [full, short] = remotes.get(repo.id)!.map(unique);
+    const fullAt = full ? boundedIndexes(outside, full, { gitSuffix: true, afterSlash: true })[0] : undefined;
+    const shortAt = fullAt === undefined && short ? boundedIndexes(outside, short, { gitSuffix: true })[0] : undefined;
+    if (fullAt !== undefined) add(repo, fullAt, full!.length);
+    else if (shortAt !== undefined) add(repo, shortAt, short!.length);
+  }
+
+  const namesOf = (repo: RepoIdentity) =>
+    [...new Set([repo.name, path.basename(repo.path.replace(/[\\/]+$/, "")), repo.remoteUrl ? remoteName(repo.remoteUrl) : ""].map((name) => name.trim().toLowerCase()).filter((name) => name.length >= 3))];
+  const owners = new Map<string, Set<string>>();
+  for (const repo of repos) for (const name of namesOf(repo)) owners.set(name, (owners.get(name) ?? new Set()).add(repo.id));
+  for (const repo of repos) {
+    for (const name of namesOf(repo)) {
+      if (owners.get(name)!.size > 1) continue;
+      const original = [repo.name, path.basename(repo.path.replace(/[\\/]+$/, "")), repo.remoteUrl ? remoteName(repo.remoteUrl) : ""].find((candidate) => candidate.trim().toLowerCase() === name)!;
+      if (isDistinctiveName(original)) {
+        const at = boundedIndexes(outside, name, { afterSlash: true })[0];
+        if (at !== undefined) add(repo, at, name.length);
+        continue;
+      }
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const nextToRepo = new RegExp(`\\b(?:repo|repository)\\s+[\`'"]?(${escaped})(?![\\w-])|(?<![\\w.-])(${escaped})[\`'"]?\\s+(?:repo|repository)\\b`, "i").exec(outside);
+      if (nextToRepo) add(repo, nextToRepo.index + nextToRepo[0].toLowerCase().indexOf(name), name.length);
+    }
+  }
+  return [...found.values()].sort((a, b) => a.at - b.at).map(({ repo, match }) => ({ repo, match }));
+}
+
+/**
+ * Where `key` occurs in `text` as a whole: not inside a longer name, nor (unless `afterSlash`) after a path separator.
+ * `gitSuffix`: `.git` may follow it (a remote URL).
+ */
+function boundedIndexes(text: string, key: string, options: { gitSuffix?: boolean; afterSlash?: boolean } = { afterSlash: true }): number[] {
+  const indexes: number[] = [];
+  for (let at = text.indexOf(key); at !== -1; at = text.indexOf(key, at + 1)) {
+    const before = text[at - 1] ?? "";
+    let rest = text.slice(at + key.length);
+    if (options.gitSuffix && /^\.git(?![\w-])/.test(rest)) rest = rest.slice(4);
+    if (/[\w.-]/.test(before) || (before === "/" && !options.afterSlash)) continue;
+    if (/^[\w-]/.test(rest) || /^\.[\w-]/.test(rest)) continue;
+    indexes.push(at);
+  }
+  return indexes;
+}
+
+/** How a text may name a repository by its remote: `host/owner/name`, and `owner/name` (not for Azure DevOps' `_git` paths). */
+function remoteKeys(url: string): string[] {
+  const parts = remotePath(url);
+  if (parts.length < 3) return [];
+  const full = parts.join("/").toLowerCase();
+  return parts.includes("_git") ? [full] : [full, parts.slice(-2).join("/").toLowerCase()];
+}
+
+function remoteName(url: string): string {
+  return remotePath(url).at(-1) ?? "";
+}
+
+/** A remote URL's host and path: `git@github.com:acme/tools.git` and `https://user@github.com/acme/tools` are github.com, acme, tools. */
+function remotePath(url: string): string[] {
+  const rest = url
+    .trim()
+    .replace(/^[a-z][\w+.-]*:\/\//i, "")
+    .replace(/^[^@/]+@/, "")
+    .replace(/^([^/:]+):(?!\d+\/)/, "$1/")
+    .replace(/\.git\/?$/i, "")
+    .replace(/\/+$/, "");
+  return rest.split("/").filter(Boolean);
+}
+
+/** A name of several words (`agent-hub`, `WindowsVMAgent`) or with digits is unlikely to be meant as an ordinary word. */
+function isDistinctiveName(name: string): boolean {
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean);
+  return name.trim().length >= 4 && (words.length >= 2 || /\d/.test(name));
+}
+
+/** A related repository's skill as an agent session gets it: its SKILL.md on this machine. */
+export interface RelatedSkill {
+  name: string;
+  description: string;
+  /** Absolute path of its SKILL.md. */
+  file: string;
+  /** The related repository's name. */
+  repo: string;
+  /**
+   * The task's repository, the hub or an earlier related repository has a skill of the same name: the skill tool loads
+   * that one, so the agent reads this one's SKILL.md instead (and it is never required).
+   */
+  shadowed: boolean;
+}
+
+/** A related repository as an agent session gets it: its folder on this machine, its guidance and its skills. */
+export interface RelatedRepoView {
+  related: RelatedRepo;
+  folder: string;
+  skills: RelatedSkill[];
+}
+
+/**
+ * The task's related repositories that are registered on this machine (`folder` looks them up in the hub's registry),
+ * with their skills; a skill whose name `taken` (the task's repository's and the hub's skills) or an earlier related
+ * repository already uses is shadowed.
+ */
+export function relatedRepoViews(related: readonly RelatedRepo[], folder: (repoId: string) => string | null, taken: readonly string[]): RelatedRepoView[] {
+  const names = new Set(taken.map((name) => name.toLowerCase()));
+  const views: RelatedRepoView[] = [];
+  for (const repo of related) {
+    const root = folder(repo.repoId);
+    if (!root) continue;
+    const skills: RelatedSkill[] = [];
+    for (const skill of repo.context.skills) {
+      const file = path.resolve(root, ...skill.path.split("/"));
+      if (!isInsideFolder(root, file)) continue;
+      skills.push({ name: skill.name, description: skill.description, file, repo: repo.name, shadowed: names.has(skill.name.toLowerCase()) });
+      names.add(skill.name.toLowerCase());
+    }
+    views.push({ related: repo, folder: root, skills });
+  }
+  return views;
+}
+
+function isInsideFolder(folder: string, file: string): boolean {
+  const relative = path.relative(path.resolve(folder), file);
+  return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+/** "2 instruction file(s) · 3 repo skill(s) · stack: Rust" - what the hub found in a related repository. */
+export function describeRelated(related: RelatedRepo): string {
+  const context = related.context;
+  const parts = [
+    context.instructions.length ? `${context.instructions.length} instruction file(s)` : null,
+    context.guides.length ? `${context.guides.length} guide(s)` : null,
+    context.designDocs.length ? `${context.designDocs.length} design doc(s)` : null,
+    context.skills.length ? `${context.skills.length} repo skill(s)` : null,
+    context.agents?.length ? `${context.agents.length} custom agent(s)` : null,
+    context.prompts?.length ? `${context.prompts.length} prompt file(s)` : null,
+    context.stack.length ? `stack: ${context.stack.join(", ")}` : null,
+  ].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "no guidance of its own";
+}
+
+/** Why a task concerns a related repository, in words: "the request names it (as “vm-agent”)". */
+export function relatedReason(related: Pick<RelatedRepo, "reason" | "match">): string {
+  return related.reason === "manager" ? "the manager named it" : `the request names it${related.match ? ` (as “${truncate(related.match, 120)}”)` : ""}`;
+}
+
+/** The timeline's line for a related repository: "Related repository vm-agent: the request names it; 2 repo skill(s)". */
+export function relatedSummary(related: RelatedRepo): string {
+  return `Related repository ${related.name}: ${relatedReason(related)}; ${describeRelated(related)}`;
 }
 
 /** Instruction files the Copilot runtime loads by itself (from the root of the agent's worktree). */
@@ -232,6 +452,28 @@ export function skillRootsIn(folder: string): string[] {
       return false;
     }
   });
+}
+
+/** The instruction files of a working folder on disk: the root ones (AGENTS.md, .github/copilot-instructions.md, …) and the path-specific ones. */
+export function instructionFilesIn(folder: string): string[] {
+  const files = INSTRUCTION_FILES.map((file) => path.join(folder, file)).filter((file) => {
+    try {
+      return fs.lstatSync(file).isFile();
+    } catch {
+      return false;
+    }
+  });
+  for (const dir of [".github/instructions", ".claude/rules"]) {
+    try {
+      for (const entry of fs.readdirSync(path.join(folder, dir), { withFileTypes: true, recursive: true })) {
+        const file = path.join(entry.parentPath, entry.name);
+        if (entry.isFile() && SCOPED_INSTRUCTIONS.test(path.relative(folder, file).replace(/\\/g, "/"))) files.push(file);
+      }
+    } catch {
+      // No such folder.
+    }
+  }
+  return files.slice(0, MAX_LISTED);
 }
 
 export interface HubSkills {

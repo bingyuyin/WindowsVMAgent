@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentDriver, AgentObserver, UserQuestion } from "../agents/driver.ts";
 import type { Bus } from "../bus.ts";
-import { describeContext, discoverContext, type HubSkills } from "../context.ts";
+import { describeContext, discoverContext, MAX_RELATED_REPOS, relatedSummary, reposNamedIn, requestText, type HubSkills } from "../context.ts";
 import { formatOfPath, type DocTemplates } from "../docs.ts";
 import { branchWebUrl, primaryRemote, pullRequestPageUrl, pushBranch, remoteBranchHead, sanitizeRemoteUrl, type PullRequestCreator } from "../remote.ts";
 import { nextFinalNumber } from "../review/discussion.ts";
@@ -44,6 +44,8 @@ import {
   type NewTaskEvent,
   type PullRequestInfo,
   type PushInfo,
+  type RelatedRepo,
+  type RelatedRepoReason,
   type Repo,
   type ReviewEvent,
   type ReviewPullRequest,
@@ -1316,6 +1318,9 @@ export class TaskRunner {
       // A code review reads the guidance of the reviewed change, as its reviewers' worktrees do.
       task.context = await discoverContext(repo.path, task.review?.target.headSha ?? task.baseSha!, { standards: repo.standards });
       this.emit(task, { type: "info", text: `Repository context: ${describeContext(task.context)}`, data: { context: true } });
+      const related = await this.relatedRepos(task, repo);
+      if (related.length) task.context.related = related;
+      for (const other of related) this.emit(task, { type: "info", text: relatedSummary(other), data: { relatedRepo: other.repoId } });
       this.publish(task);
       const testRunsKey = `${repo.path}#tests`;
       const engine = new WorkflowEngine(task, {
@@ -1331,6 +1336,18 @@ export class TaskRunner {
           resolve: async (target, base) =>
             resolveReviewTarget(repo.path, target, { baseRef: base, defaultBranch: await defaultBranchOf(repo.path, repo.defaultBranch), lookup: this.deps.reviewHost }),
           adopt: (resolved) => this.adoptPlannedReview(task, repo, resolved),
+        },
+        repos: {
+          candidates: () => this.otherRepos(repo).map(({ id, name, path: folder, remoteUrl }) => ({ id, name, path: folder, remoteUrl })),
+          relate: async (ids) => {
+            const found: RelatedRepo[] = [];
+            for (const other of this.otherRepos(repo).filter((candidate) => ids.includes(candidate.id))) {
+              const read = await this.readRelated(task, other, "manager");
+              if (read) found.push(read);
+            }
+            return found;
+          },
+          folder: (id) => this.otherRepos(repo).find((other) => other.id === id)?.path ?? null,
         },
       });
       entry.engine = engine;
@@ -1403,6 +1420,48 @@ export class TaskRunner {
     }
   }
 
+  /**
+   * The other registered repositories the task concerns - those its request names (see {@link reposNamedIn}), then those
+   * the manager named - with the guidance the hub finds in each one's checkout; `known` ones are not read again. One
+   * the hub cannot read is left out with a warning.
+   */
+  private async relatedRepos(task: Task, repo: Repo, known: readonly RelatedRepo[] = []): Promise<RelatedRepo[]> {
+    const others = this.otherRepos(repo);
+    const wanted: Array<{ repo: Repo; reason: RelatedRepoReason; match?: string }> = [];
+    for (const { repo: named, match } of reposNamedIn(requestText(task), this.deps.store.repos, repo.id)) {
+      const other = others.find((candidate) => candidate.id === named.id);
+      if (other) wanted.push({ repo: other, reason: "request", match });
+    }
+    for (const id of task.plan?.relatedRepos ?? []) {
+      const other = others.find((candidate) => candidate.id === id);
+      if (other && !wanted.some((entry) => entry.repo.id === id)) wanted.push({ repo: other, reason: "manager" });
+    }
+    const related: RelatedRepo[] = [];
+    for (const entry of wanted.filter((candidate) => !known.some((other) => other.repoId === candidate.repo.id)).slice(0, Math.max(0, MAX_RELATED_REPOS - known.length))) {
+      const read = await this.readRelated(task, entry.repo, entry.reason, entry.match);
+      if (read) related.push(read);
+    }
+    return related;
+  }
+
+  /** The registered repositories other than the task's. */
+  private otherRepos(repo: Repo): Repo[] {
+    return this.deps.store.repos.filter((other) => other.id !== repo.id);
+  }
+
+  /** A registered repository's guidance as its checkout has it now, or null (with a warning) when the hub cannot read it. */
+  private async readRelated(task: Task, repo: Repo, reason: RelatedRepoReason, match?: string): Promise<RelatedRepo | null> {
+    try {
+      const info = await inspectRepo(repo.path);
+      if (!info.headSha) throw new Error("it has no commits");
+      const context = await discoverContext(repo.path, info.headSha, { standards: repo.standards });
+      return { repoId: repo.id, name: repo.name, reason, ...(match ? { match } : {}), ...(info.branch ? { ref: info.branch } : {}), sha: info.headSha, context };
+    } catch (error) {
+      this.emit(task, { type: "warning", text: `Could not read the related repository ${repo.name} (${truncate(errorMessage(error), 300)}); the agents work without it.` });
+      return null;
+    }
+  }
+
   private workspaceFor(task: Task, repo: Repo, root = task.workspaceRoot ?? path.join(this.deps.worktreesDir, task.id)): GitTaskWorkspace {
     return new GitTaskWorkspace({
       repoPath: repo.path,
@@ -1433,12 +1492,17 @@ export class TaskRunner {
     task.review = { target, rounds: [], comments: [] };
     task.baseSha = baseSha;
     task.baseRef = target.baseRef;
-    task.context = context;
+    // The related repositories stay; the reviewed change's description may name more.
+    const known = task.context?.related ?? [];
+    const more = await this.relatedRepos(task, repo, known);
+    const related = [...known, ...more];
+    task.context = { ...context, ...(related.length ? { related } : {}) };
     this.emit(task, {
       type: "info",
       text: `Reviewing ${reviewedChange(target)} (${target.headSha.slice(0, 10)}) against ${target.baseRef}: the task branch ${task.branch} now points at the reviewed head`,
     });
     this.emit(task, { type: "info", text: `Repository context of the reviewed change: ${describeContext(context)}`, data: { context: true } });
+    for (const other of more) this.emit(task, { type: "info", text: relatedSummary(other), data: { relatedRepo: other.repoId } });
     this.comm(task, { from: "manager", to: "manager", kind: "lifecycle", text: `Fetched ${reviewedChange(target)} (${target.headSha.slice(0, 10)}) to review against ${target.baseRef}` });
     this.publish(task);
     return this.workspaceFor(task, repo);

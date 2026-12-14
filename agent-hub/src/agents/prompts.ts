@@ -1,5 +1,6 @@
-import { isAutoLoadedInstruction, type RoleGuidance } from "../context.ts";
+import { isAutoLoadedInstruction, relatedReason, type RelatedRepoView, type RepoIdentity, type RequiredSkill, type RoleGuidance } from "../context.ts";
 import { docForPrompt } from "../docs.ts";
+import { sanitizeRemoteUrl } from "../remote.ts";
 import {
   isCodeReviewRole,
   isDocStage,
@@ -10,7 +11,6 @@ import {
   type AgentRole,
   type AuthorSubmission,
   type ChangeRequest,
-  type ContextSkill,
   type DocFormat,
   type RepoContext,
   type ReviewComment,
@@ -87,12 +87,12 @@ function skillsLine(skills: string[]): string[] {
 }
 
 /** The repository skills the agent must load: the hub checks that it did before it accepts the agent's result. */
-function repoSkillsLine(skills: readonly Pick<ContextSkill, "name" | "path">[]): string[] {
+function repoSkillsLine(skills: readonly RequiredSkill[]): string[] {
   if (!skills.length) return [];
   const join = (items: string[]) => (items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : items[0]);
   const many = skills.length > 1;
   return [
-    `- Repository skill${many ? "s" : ""} for this task: load ${join(skills.map((skill) => `\`${skill.name}\``))} with the skill tool before you start (or open ${join(skills.map((skill) => `\`${skill.path}\``))} with the view tool) and follow ${many ? "them" : "it"}. The repository wrote ${many ? "them" : "it"} for this kind of work, so ${many ? "they take" : "it takes"} precedence over the hub's general best practices. The hub checks that you loaded ${many ? "them" : "it"} before it accepts your result.`,
+    `- Repository skill${many ? "s" : ""} for this task: load ${join(skills.map((skill) => `\`${skill.name}\`${skill.repo ? ` (from the related repository ${skill.repo})` : ""}`))} with the skill tool before you start (or open ${join(skills.map((skill) => `\`${skill.path}\``))} with the view tool) and follow ${many ? "them" : "it"}. ${many ? "They were" : "It was"} written for this kind of work, so ${many ? "they take" : "it takes"} precedence over the hub's general best practices. The hub checks that you loaded ${many ? "them" : "it"} before it accepts your result.`,
   ];
 }
 
@@ -124,7 +124,9 @@ export interface SystemPromptOptions {
   /** The repository's guidance for the role: its agent profiles and, for reviewers, the code review instructions. */
   guidance?: RoleGuidance;
   /** Repository skills the agent must load for this task. */
-  repoSkills?: readonly Pick<ContextSkill, "name" | "path">[];
+  repoSkills?: readonly RequiredSkill[];
+  /** The other repositories the task concerns, where they are on this machine and their skills. */
+  related?: readonly RelatedRepoView[];
 }
 
 /** Rules for change requests the user makes after a task ran (comment IDs U1, U2, ...). */
@@ -148,7 +150,63 @@ const STAY_IN_SCOPE = [
 ];
 
 export function systemPromptFor(role: AgentRole, env: AgentEnvironment, skills: string[] = [], options: SystemPromptOptions = {}): string {
-  return hubSystemPrompt(role, env, skills, options) + repositoryGuidanceBlock(options.guidance);
+  return hubSystemPrompt(role, env, skills, options) + repositoryGuidanceBlock(options.guidance) + relatedReposBlock(options.related, role);
+}
+
+/** Roles that change files in their worktree (the executor only runs commands). */
+const AUTHOR_ROLES: ReadonlySet<AgentRole> = new Set(["designer", "writer", "coder", "resolver", "fixer"]);
+
+/**
+ * The other repositories the task concerns: why, where each one is, and its guidance - read where the agent's work
+ * uses that repository's code. Its instruction files are listed, not loaded: they were written for its own code.
+ */
+function relatedReposBlock(related: readonly RelatedRepoView[] | undefined, role: AgentRole): string {
+  if (!related?.length) return "";
+  const planner = role === "planner";
+  const lines: string[] = [];
+  for (const { related: repo, folder, skills } of related) {
+    const context = repo.context;
+    const quoted = (items: readonly string[], max = 10) => items.slice(0, max).map((item) => `\`${item}\``).join(", ") + (items.length > max ? `, … (${items.length - max} more)` : "");
+    const scopes = new Map((context.instructionScopes ?? []).map((scope) => [scope.path, scope]));
+    const instructions = context.instructions
+      .slice(0, 12)
+      .map((file) => {
+        const applyTo = scopes.get(file)?.applyTo ?? [];
+        return `\`${file}\`${applyTo.length ? ` (for ${applyTo.slice(0, 3).map((glob) => `\`${glob}\``).join(", ")})` : ""}`;
+      })
+      .join(", ");
+    const access = planner
+      ? "Every sub-agent can read it and load its skills."
+      : `Read it where your work needs it (the view, grep and glob tools work there)${AUTHOR_ROLES.has(role) ? "; you change only your working directory" : ""}.`;
+    lines.push(
+      "",
+      `## Related repository: ${repo.name}`,
+      "",
+      `The task concerns this repository besides its own: ${relatedReason(repo)}. It is the user's checkout at \`${folder}\`${repo.ref ? ` (branch \`${repo.ref}\`, commit ${repo.sha.slice(0, 10)})` : ` (commit ${repo.sha.slice(0, 10)})`}. ${access} Where ${planner ? "the task's work" : isReviewerRole(role) ? "the change" : "your work"} uses, ports or follows its code, its own guidance applies (paths relative to its folder):`,
+    );
+    if (instructions) lines.push(`- Instruction files (not loaded for you, as they are written for its code; read the ones that apply): ${instructions}`);
+    if (context.guides.length) lines.push(`- Guides: ${quoted(context.guides)}`);
+    if (context.designDocs.length) lines.push(`- Design docs/ADRs: ${quoted(context.designDocs, 8)}`);
+    if (skills.length) {
+      lines.push(
+        planner
+          ? "- Skills (in `submit_plan`, name in `skills` the ones a team's agents must load for this request, as for the task's repository's skills):"
+          : "- Skills (load the ones that apply to your work with the skill tool):",
+      );
+      for (const skill of skills.slice(0, 15)) {
+        lines.push(
+          `  - \`${skill.name}\`${skill.description ? ` - ${skill.description}` : ""}${skill.shadowed ? ` (another skill has this name here: ${planner ? "its agents read" : "read"} \`${skill.file}\` with the view tool instead)` : ""}`,
+        );
+      }
+    }
+    const agents = context.agents ?? [];
+    if (agents.length) {
+      lines.push(`- Custom agents it defines (read a profile when its focus fits ${planner ? "a team's" : "your"} work): ${agents.slice(0, 8).map((agent) => `\`${agent.name}\` (\`${agent.path}\`)`).join(", ")}${agents.length > 8 ? ", …" : ""}`);
+    }
+    if (context.prompts?.length) lines.push(`- Prompt files: ${quoted(context.prompts.map((prompt) => prompt.path), 6)}`);
+    if (context.stack.length) lines.push(`- Stack: ${context.stack.join(", ")}`);
+  }
+  return lines.join("\n");
 }
 
 /** The repository's own guidance for the role: its agent profiles and, for reviewers, its instructions for code review. */
@@ -927,19 +985,21 @@ export function executionPrompt(input: ExecutionPromptInput): string {
   return parts.join("\n");
 }
 
-export function plannerPrompt(task: Task, context: RepoContext | undefined): string {
+export function plannerPrompt(task: Task, context: RepoContext | undefined, candidates: readonly RepoIdentity[] = []): string {
   const skills = context?.techSkills?.length
     ? ` and the technology skills ${context.techSkills.map((skill) => `\`${skill}\``).join(", ")} for the files its work touches (the change so far, or the files your assignment for its stage names)`
     : "";
   return [
     requestBlock(task),
     contextBlock(context, "planner"),
+    ...otherReposBlock(candidates, context),
     "",
     "## Plan this task",
     "",
     "Inspect the repository as much as you need to understand what the request involves (structure, relevant code, how it is built and tested).",
     `Every sub-agent you create starts with the repository context above, the instruction files, the repository's agent profile for its role (when one fits) and the hub's best-practice skills for its role${skills}. Your briefing adds what you learned that is specific to this request.`,
     ...(context?.skills.length ? [REPO_SKILLS_CHOICE] : []),
+    ...(hasRelatedSkills(context) ? [RELATED_SKILLS_CHOICE] : []),
     "Then call `submit_plan` with the stages to run, your rationale, a concrete assignment for each stage's agents and the briefing.",
     'If the request is to review an existing change (a pull request or a branch), call it with stages ["review"], `review_target` and the reviewers\' focus in `instructions.review` instead.',
   ].join("\n");
@@ -947,6 +1007,25 @@ export function plannerPrompt(task: Task, context: RepoContext | undefined): str
 
 const REPO_SKILLS_CHOICE =
   "The repository has its own skills (listed above). Read the description of each one and name in `skills` the ones each team's agents must load for this request - for example its migration skill for a migration task, its review skill for a code review (`skills.review`). The hub requires those agents to load them before it accepts their work, so leave out skills that do not apply.";
+const RELATED_SKILLS_CHOICE =
+  "The related repositories' skills (under \"Related repository\" in your instructions) can be named in `skills` the same way, for the teams whose work uses that repository's code.";
+
+const hasRelatedSkills = (context: RepoContext | undefined) => (context?.related ?? []).some((repo) => repo.context.skills.length);
+
+/** The hub's other repositories the task does not concern yet: the planner names in `related_repos` those the request concerns. */
+function otherReposBlock(candidates: readonly RepoIdentity[], context: RepoContext | undefined): string[] {
+  const others = candidates.filter((repo) => !(context?.related ?? []).some((related) => related.repoId === repo.id));
+  if (!others.length) return [];
+  return [
+    "",
+    "## Other repositories in the hub",
+    "",
+    "Besides the task's repository, the user registered these repositories in the hub:",
+    ...others.slice(0, 20).map((repo) => `- \`${repo.name}\` at \`${repo.path}\`${repo.remoteUrl ? ` (${sanitizeRemoteUrl(repo.remoteUrl)})` : ""}`),
+    ...(others.length > 20 ? [`- … (${others.length - 20} more)`] : []),
+    "When the request concerns one of them too - its work reads, ports or follows that repository's code, or must fit it - name it in `related_repos`: every sub-agent can then read it and load its skills. Leave out the ones it does not concern.",
+  ];
+}
 
 /** The task branch as the manager's planner finds it when it re-plans. */
 export interface TaskHeadInfo {
@@ -1000,7 +1079,7 @@ export function stageState(task: Task, stage: Stage): string {
  * The manager re-plans the task for the user's change requests: where the task stands, what was asked, and which
  * teams (stages) to keep, add or drop.
  */
-export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest[], context: RepoContext | undefined, branch: TaskHeadInfo): string {
+export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest[], context: RepoContext | undefined, branch: TaskHeadInfo, candidates: readonly RepoIdentity[] = []): string {
   const ids = requests.map((request) => request.id).join(", ");
   const from = requests[0]?.from;
   const failure = requests.find((request) => request.failure)?.failure;
@@ -1022,6 +1101,7 @@ export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest
     requestBlock(task),
     contextBlock(context, "planner"),
     briefingBlock(task),
+    ...otherReposBlock(candidates, context),
     "",
     "## Where the task stands",
     "",
@@ -1042,10 +1122,13 @@ export function changePlannerPrompt(task: Task, requests: readonly ChangeRequest
     "- `instructions`: the assignment for each added stage (required) and, when it helps, for the change stage: what to do for the request, scope, acceptance criteria; for testing the exact commands to run. An assignment you give replaces the stage's current one.",
     "- `rationale`: why this fits the request, in 1-3 sentences. `briefing`: only when what the agents should know about the repository changed.",
     "- When the request adds a deliverable the task's plan did not have (a new component, a CI pipeline, a refactor - not a change to the work it has), plan it all the same, and end the `rationale` by suggesting the user make such work a follow-up task: a task per deliverable keeps each review small.",
-    ...(context?.skills.length
+    ...(context?.skills.length || hasRelatedSkills(context)
       ? [
-          "- `skills`: when the request calls for repository skills, the ones each stage's agents must load (a stage you name replaces its current list; omit the stages that keep theirs).",
+          "- `skills`: when the request calls for repository skills (the task's repository's, or a related repository's), the ones each stage's agents must load (a stage you name replaces its current list; omit the stages that keep theirs).",
         ]
+      : []),
+    ...(otherReposBlock(candidates, context).length
+      ? ["- `related_repos`: only when the request concerns another repository listed above that the task does not concern yet (its agents can then read it and load its skills)."]
       : []),
     "A change request never turns the task into a code review. Be quick: the state above and a short look at the repository are enough.",
   ];

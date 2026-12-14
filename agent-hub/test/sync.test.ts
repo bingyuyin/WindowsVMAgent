@@ -451,6 +451,28 @@ describe("data sync", () => {
     const resumed = planLoad({ ...snapshot, tasks: [{ task: task("T-030", 1, 1, { lastSeq: 2 }), files: new Map([["events.jsonl", timeline]]) }], todos: [] }, { ...local, tasks: [] }, { keepLowIds: false });
     assert.equal(resumed.tasks[0]!.task.lastSeq, 5);
     assert.ok(resumed.tasks[0]!.files.get("events.jsonl")!.toString().endsWith('"text":"e5"}\n'));
+
+    // The repositories a task is related to follow the mapping too: one with no counterpart here is dropped, even when a
+    // repository here has its id, and so is the task's own.
+    const empty = { instructions: [], guides: [], designDocs: [], skills: [], skillRoots: [], validation: [], stack: [], discoveredAt: at(1) };
+    const related = (repoId: string) => ({ repoId, name: repoId, reason: "manager" as const, sha: "a".repeat(40), context: empty });
+    const relatedTask = task("T-040", 1, 1, {
+      plan: { stages: ["coding"], rationale: "r", instructions: {}, plannedAt: at(1), relatedRepos: ["vm", "gone", "app"] },
+      context: { ...empty, related: [related("vm"), related("gone"), "junk" as never] },
+    });
+    const here = (id: string, name: string, remoteUrl: string) => ({ id, name, path: `/${id}`, defaultBranch: "main", remoteUrl, addedAt: at(0) });
+    const mapped = planLoad(
+      {
+        ...snapshot,
+        repos: [...snapshot.repos, { id: "vm", name: "vm-agent", remoteUrl: "https://github.com/acme/vm-agent.git" }, { id: "gone", name: "gone", remoteUrl: null }],
+        tasks: [{ task: relatedTask, files: new Map() }],
+        todos: [],
+      },
+      { ...local, tasks: [], repos: [...local.repos, here("compute-vm", "Compute VM", "git@github.com:acme/vm-agent.git"), here("vm", "unrelated", "https://github.com/acme/other")] },
+      { keepLowIds: false },
+    ).tasks[0]!.task;
+    assert.deepEqual(mapped.plan?.relatedRepos, ["compute-vm"]);
+    assert.deepEqual(mapped.context?.related?.map((item) => [item.repoId, item.name]), [["compute-vm", "Compute VM"]]);
   });
 
   test("loaded task folders are swapped in only once all of them are written", () => {

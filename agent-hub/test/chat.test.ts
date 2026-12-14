@@ -953,6 +953,84 @@ describe("live chat", () => {
     }
   });
 
+  test("a chat about a task of another repository can load that repository's skills and read its instruction files without approval", async () => {
+    const h = setup();
+    const other = path.join(h.root, "vm-agent");
+    const write = (file: string, content: string) => {
+      fs.mkdirSync(path.dirname(path.join(other, file)), { recursive: true });
+      fs.writeFileSync(path.join(other, file), content);
+    };
+    write(".github/skills/vm-retry/SKILL.md", "---\nname: vm-retry\ndescription: How the VM agent retries calls\n---\n");
+    write("AGENTS.md", "# VM agent rules\n");
+    write(".github/instructions/rust.instructions.md", "---\napplyTo: '**/*.rs'\n---\nRust rules\n");
+    write("src/retry.rs", "fn retry() {}\n");
+    h.store.addRepo({ id: "vm-agent", name: "vm-agent", path: other, defaultBranch: "main", remoteUrl: null, addedAt: nowIso() });
+    const addTask = (id: string, repoId: string) => {
+      const now = nowIso();
+      h.store.addTask({
+        id,
+        title: `Task of ${repoId}`,
+        description: "Retries",
+        kind: "coding",
+        repoId,
+        repoName: repoId,
+        baseRef: "main",
+        authorModel: "gpt-test",
+        reviewerModel: "gpt-test",
+        maxRounds: 3,
+        status: "completed",
+        phase: "done",
+        currentRound: 1,
+        stages: [],
+        sessions: [],
+        usage: { inputTokens: 0, outputTokens: 0, premiumRequests: 0, modelCalls: 0 },
+        attempt: 1,
+        createdAt: now,
+        updatedAt: now,
+        lastSeq: 0,
+      });
+    };
+    try {
+      addTask("T-001", "vm-agent");
+      addTask("T-002", "sample");
+      const chat = await h.chats.create({ repoId: "sample", taskId: "T-001", text: "How should retries work?" });
+      await waitFor(() => h.backend.prompts.length === 1);
+      const own = [path.join(h.repoPath, ".github", "skills"), HUB_SKILLS.dir];
+      assert.deepEqual(h.backend.agent.skillDirectories, [...own, path.join(other, ".github", "skills")], "after the workspace's and the hub's");
+      assert.match(
+        h.backend.prompts[0]!,
+        new RegExp(
+          `\\nThe task's repository vm-agent is at ${literally(other)}, not your working directory\\. Its guidance applies to its code: you can read its instruction files \`AGENTS\\.md\`, \`\\.github/instructions/rust\\.instructions\\.md\` and load its skills with the skill tool, without approval\\. Read the files you need`,
+        ),
+      );
+      const ask = (file: string) => h.backend.agent.onPermission({ kind: "read", path: path.join(other, file) });
+      const reads = [ask("AGENTS.md"), ask(".github/instructions/rust.instructions.md"), ask(".github/skills/vm-retry/SKILL.md")];
+      assert.deepEqual(pending(h.chats, chat.id), [], "its guidance needs no approval");
+      assert.deepEqual(await Promise.all(reads), [APPROVE, APPROVE, APPROVE]);
+      // Its other files are read as any file outside the workspace: the user decides.
+      const code = ask("src/retry.rs");
+      await waitFor(() => pending(h.chats, chat.id).length === 1);
+      h.chats.decide(chat.id, pending(h.chats, chat.id)[0]!.id, "allow");
+      assert.deepEqual(await code, APPROVE);
+      h.backend.agent.onEvent({ type: "idle" });
+
+      // A task of the chat's own repository: the session opens again, resumed, without the other repository's skills.
+      await h.chats.update(chat.id, { taskId: "T-002" });
+      await h.chats.send(chat.id, "And this one?");
+      await waitFor(() => h.backend.prompts.length === 2);
+      assert.deepEqual([h.backend.specs.length, h.backend.disposed, h.backend.agent.resume, h.backend.agent.skillDirectories], [2, 1, true, own]);
+      assert.doesNotMatch(h.backend.prompts[1]!, /vm-agent/);
+      const outside = h.backend.agent.onPermission({ kind: "read", path: path.join(other, "AGENTS.md") });
+      await waitFor(() => pending(h.chats, chat.id).length === 1);
+      h.chats.decide(chat.id, pending(h.chats, chat.id)[0]!.id, "deny");
+      assert.equal((await outside).kind, "reject");
+      h.backend.agent.onEvent({ type: "idle" });
+      await h.chats.shutdown();
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("deleting a chat deletes its session and its own folder, never the repository", async () => {
     const h = setup();
     try {
@@ -1205,6 +1283,14 @@ describe("live chat", () => {
       "approve",
       "relative to the folder the command runs in",
     );
+    // What the chat may read without asking (another repository's guidance) counts as inside only for commands that only read.
+    const guidance = path.resolve(workspace, "..", "vm-agent", "AGENTS.md");
+    const withGuidance = { ...context, readRoots: [guidance], allowed: { edits: true, commands: true } };
+    assert.deepEqual(evaluateChatPermission({ ...shell(`Get-Content ${guidance}`, true), possiblePaths: [guidance] }, withGuidance), { kind: "approve" });
+    for (const command of [`Set-Content ${guidance} x`, `Remove-Item ${guidance}`, `echo x > ${guidance}`]) {
+      const verdict = evaluateChatPermission({ ...shell(command), possiblePaths: [guidance] }, withGuidance);
+      assert.equal(verdict.kind === "ask" ? verdict.approval.warning : verdict.kind, `It uses files outside the workspace: ${guidance}.`, command);
+    }
 
     // A chat that allows everything asks about nothing and refuses nothing but persistent memory, even what it cannot check.
     const everything = { ...context, access: "allow-all" as const };

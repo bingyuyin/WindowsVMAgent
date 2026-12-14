@@ -143,12 +143,12 @@ export const hang: Step = () => new Promise<void>(() => {});
 
 let toolCalls = 0;
 
-/** The agent runs a tool successfully: the skill tool (`skill`), or a read of a file in its worktree (`file`). */
+/** The agent runs a tool successfully: the skill tool (`skill`), or a read of a file (`file`: in its worktree, or an absolute path). */
 const runTool =
   (name: string, target: { skill?: string; file?: string }): Step =>
   (spec) => {
     const id = `call-${++toolCalls}`;
-    const file = target.file ? path.join(spec.workingDirectory, target.file) : undefined;
+    const file = target.file ? path.resolve(spec.workingDirectory, target.file) : undefined;
     spec.observer.onToolStart({ id, name, label: name, subAgent: false, ...(target.skill ? { skill: target.skill } : {}), ...(file ? { file } : {}) });
     spec.observer.onToolDone({ id, name, success: true });
   };
@@ -413,6 +413,21 @@ export async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promi
 
 export const branchHead = (repoPath: string, branch: string): string => git(repoPath, "rev-parse", `refs/heads/${branch}`);
 export const branchExists = (repoPath: string, branch: string): boolean => git(repoPath, "branch", "--list", branch).length > 0;
+
+/** Creates another git repository (one commit of `files` on main) next to the harness's and registers it in the hub. Returns its folder. */
+export function registerRepo(h: Pick<Harness, "root" | "store">, name: string, files: Record<string, string>): string {
+  const folder = path.join(h.root, name);
+  fs.mkdirSync(folder);
+  git(folder, "init", "-q", "-b", "main");
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
+    fs.writeFileSync(path.join(folder, file), content);
+  }
+  git(folder, "add", "-A");
+  git(folder, "commit", "-q", "-m", "initial");
+  h.store.addRepo({ id: name, name, path: folder, defaultBranch: "main", remoteUrl: null, addedAt: new Date().toISOString() });
+  return folder;
+}
 
 /**
  * Gives the sample repository an "origin" that looks like `url` (so the hub links to that host) while pushes

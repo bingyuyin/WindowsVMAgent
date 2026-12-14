@@ -18,11 +18,15 @@ import {
   frontmatterList,
   loadHubSkills,
   readFrontmatter,
+  relatedRepoViews,
+  reposNamedIn,
+  requiredRepoSkills,
   roleGuidance,
   ROLE_SKILLS,
   skillsForRole,
   skillsNamedIn,
   techSkillsFor,
+  type RepoIdentity,
 } from "../src/context.ts";
 import { docForPrompt, docForViewer, documentProblem, formatOfPath, isDocumentPath, loadDocTemplates, renderDocTemplate } from "../src/docs.ts";
 import { numstatBetween, removeFolder } from "../src/git.ts";
@@ -33,9 +37,24 @@ import { commentableLines, formatComment, mainReviewBody, pendingChanges, planPu
 import { parseReviewTarget, pullRequestRef, remoteMatches } from "../src/review/target.ts";
 import { runShellCommand } from "../src/shell.ts";
 import { isStandardsHome, normalizeRepoPath, resolveStandards, type StandardsInput } from "../src/standards.ts";
-import { rolesFor, rolesForStages, stageKindsOf, worksDetached, type CodeReview, type CodingStandards, type ContextAgent, type ContextSkill, type CuratedComment } from "../src/types.ts";
+import {
+  rolesFor,
+  rolesForStages,
+  stageKindsOf,
+  worksDetached,
+  type AgentRole,
+  type CodeReview,
+  type CodingStandards,
+  type ContextAgent,
+  type ContextSkill,
+  type CuratedComment,
+  type RelatedRepo,
+  type RepoContext,
+  type StageKind,
+  type Task,
+} from "../src/types.ts";
 import { describeTestRun, testRunEnv } from "../src/workflow/engine.ts";
-import { KeyedMutex } from "../src/util.ts";
+import { KeyedMutex, nowIso } from "../src/util.ts";
 import { pullRequestBase } from "../src/workflow/runner.ts";
 import {
   fallbackReview,
@@ -44,6 +63,7 @@ import {
   mergeWork,
   missingCommandFile,
   normalizePlan,
+  normalizeRelatedRepos,
   normalizeReview,
   normalizeTestRun,
   normalizeUnitTests,
@@ -57,6 +77,8 @@ import { readZip } from "./helpers.ts";
 const cwd = path.resolve("/work/tree");
 const author = { readOnly: false, workingDirectory: cwd };
 const reviewer = { readOnly: true, workingDirectory: cwd };
+/** A text as a regular expression that matches it literally. */
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const shell = (text: string, commands: Array<{ identifier: string; readOnly: boolean }>, extra: object = {}) => ({
   kind: "shell",
   fullCommandText: text,
@@ -328,6 +350,90 @@ describe("repository skills a task requires", () => {
     const review = normalizePlan({ stages: ["review"], review_target: "#12", rationale: "r", instructions: { review: "x" }, briefing: "b", skills: { review: ["release-notes"], coding: ["rust-migration"] } }, known);
     assert.deepEqual(review.review?.skills, ["release-notes"]);
     assert.equal(review.skills, undefined);
+  });
+});
+
+describe("related repositories", () => {
+  const repo = (id: string, name: string, folder: string, remoteUrl: string | null = null): RepoIdentity => ({ id, name, path: path.resolve(folder), remoteUrl });
+  const own = repo("hub", "WindowsVMAgent", "/src/WindowsVMAgent", "https://github.com/acme/WindowsVMAgent.git");
+  const vm = repo("vm", "Compute-IaaS-VMAgent", "/src/Compute-IaaS-VMAgent", "https://acme@dev.azure.com/acme/One/_git/Compute-IaaS-VMAgent");
+  const tools = repo("tools", "tools", "/opt/tools", "git@github.com:acme/tools.git");
+  const inner = repo("inner", "inner-lib", "/src/WindowsVMAgent/vendor/inner");
+  const sharedA = repo("a", "shared-name", "/a/shared-name");
+  const sharedB = repo("b", "shared-name", "/b/shared-name");
+  // Another checkout of the task's own repository.
+  const copy = repo("copy", "hub-copy", "/work/WindowsVMAgent", "git@github.com:acme/WindowsVMAgent.git");
+  const repos = [own, vm, tools, inner, sharedA, sharedB, copy];
+  const named = (text: string) => reposNamedIn(text, repos, own.id).map(({ repo: found, match }) => `${found.id}: ${match}`);
+
+  test("a request names another registered repository by its folder, its remote or a distinctive name", () => {
+    assert.deepEqual(named(`Port the retry policy from ${path.join(vm.path, "src", "retry.rs")}`), [`vm: ${vm.path}`]);
+    const slashed = vm.path.replace(/\\/g, "/").toLowerCase();
+    assert.deepEqual(named(`Port it from ${slashed}/src`), [`vm: ${slashed}`], "either slash style, any case");
+    assert.deepEqual(named("Use Compute-IaaS-VMAgent's retro skill here in WindowsVMAgent"), ["vm: Compute-IaaS-VMAgent"], "never the task's own");
+    assert.deepEqual(named("Compare Compute-IaaS-VMAgent2 with Compute-IaaS-VMAgent-old"), [], "longer names are other names");
+    assert.deepEqual(named("See https://dev.azure.com/acme/One/_git/Compute-IaaS-VMAgent?path=/x"), ["vm: dev.azure.com/acme/One/_git/Compute-IaaS-VMAgent"]);
+    assert.deepEqual(named("Use the tools repo helpers"), ["tools: tools"], "a one-word name next to \"repo\"");
+    assert.deepEqual(named("Use the tools in src/acme/tools/x.ts"), [], "nor as a word, nor as owner/name inside a path");
+    assert.deepEqual(named("clone git@github.com:acme/tools.git, then Compute-IaaS-VMAgent"), ["tools: acme/tools", "vm: Compute-IaaS-VMAgent"], "in the order the text names them");
+    assert.deepEqual(named(`Fix ${path.join(inner.path, "lib.c")}`), [`inner: ${inner.path}`], "the repository whose folder holds the path");
+    assert.deepEqual(named(`Fix ${path.join(own.path, "src", "a.ts")}`), []);
+    assert.deepEqual(reposNamedIn(`Fix ${path.join(inner.path, "lib.c")}`, repos, inner.id), [], "a path in the task's own repository does not name the one around it");
+    assert.deepEqual(named("Align with shared-name"), [], "a name several repositories share names none of them");
+    assert.deepEqual(named(`Also ${path.join(sharedB.path, "x.md")}`), [`b: ${sharedB.path}`]);
+    assert.deepEqual(named("Review https://github.com/acme/WindowsVMAgent/pull/42 and acme/WindowsVMAgent#17"), [], "nor does a remote: another checkout of the task's own repository");
+    assert.deepEqual(named("Compare it with hub-copy"), ["copy: hub-copy"], "named on its own, it is");
+  });
+
+  test("the planner names related repositories among the other registered ones; unknown names go back to it", () => {
+    const candidates = [vm, tools];
+    assert.deepEqual(normalizeRelatedRepos([" `compute-iaas-vmagent` ", "TOOLS", "vm", "hub"], candidates, "hub"), ["vm", "tools"]);
+    assert.deepEqual(normalizeRelatedRepos("tools, Compute-IaaS-VMAgent", candidates), ["tools", "vm"]);
+    assert.deepEqual(normalizeRelatedRepos(undefined, candidates), []);
+    assert.throws(
+      () => normalizeRelatedRepos(["infra"], candidates),
+      /^Error: related_repos: 'infra' is not one of the other repositories registered in the hub \(Compute-IaaS-VMAgent, tools\)\. Name them as listed, or leave `related_repos` out\.$/,
+    );
+    assert.throws(() => normalizeRelatedRepos(["infra"], []), /no other repository is registered in the hub/);
+    assert.throws(() => normalizeRelatedRepos({ name: "tools" }, candidates), /must be a list of repository names/);
+  });
+
+  test("a related repository's skills load from its folder; the task's and the hub's names win, and the ones the request names are required", () => {
+    const skill = (name: string, file = `.github/skills/${name}/SKILL.md`): ContextSkill => ({ name, description: `${name} rules`, path: file, source: "repo" });
+    const context = (skills: ContextSkill[]): RepoContext => ({ instructions: [], guides: [], designDocs: [], skills, skillRoots: [], validation: [], stack: [], discoveredAt: nowIso() });
+    const related: RelatedRepo[] = [
+      { repoId: "vm", name: "vm-agent", reason: "request", sha: "a".repeat(40), context: context([skill("vm-retry"), skill("code-review"), skill("api-style"), skill("escape", "../outside/SKILL.md")]) },
+      { repoId: "gone", name: "gone", reason: "manager", sha: "b".repeat(40), context: context([skill("gone-skill")]) },
+      { repoId: "x", name: "x-repo", reason: "manager", sha: "c".repeat(40), context: context([skill("vm-retry"), skill("x-tracing")]) },
+    ];
+    const folders: Record<string, string> = { vm: path.resolve("/src/vm"), x: path.resolve("/src/x") };
+    const views = relatedRepoViews(related, (id) => folders[id] ?? null, ["api-style", "code-review"]);
+    assert.deepEqual(views.map((view) => [view.related.repoId, view.folder]), [["vm", folders.vm], ["x", folders.x]], "a repository not registered here is left out");
+    const shadows = (index: number) => views[index]!.skills.map((found) => [found.name, found.shadowed]);
+    assert.deepEqual(shadows(0), [["vm-retry", false], ["code-review", true], ["api-style", true]], "a path out of its folder is dropped");
+    assert.deepEqual(shadows(1), [["vm-retry", true], ["x-tracing", false]], "an earlier related repository's name wins too");
+    assert.equal(views[0]!.skills[0]!.file, path.join(folders.vm!, ".github", "skills", "vm-retry", "SKILL.md"));
+
+    const relatedSkills = views.flatMap((view) => view.skills);
+    const task = {
+      title: "Retry",
+      description: "Port the VM retry policy and follow the code review checklist",
+      context: { ...context([skill("api-style")]), related },
+      plan: { skills: { coding: ["api-style", "x-tracing"] } },
+    } as unknown as Task;
+    const required = (role: AgentRole, stage?: StageKind) => requiredRepoSkills(task, role, stage, [], relatedSkills).map((found) => [found.name, found.path, found.repo]);
+    assert.deepEqual(required("coder", "coding"), [
+      ["api-style", ".github/skills/api-style/SKILL.md", undefined],
+      ["vm-retry", views[0]!.skills[0]!.file, "vm-agent"],
+      ["x-tracing", views[1]!.skills[1]!.file, "x-repo"],
+    ]);
+    assert.deepEqual(required("code-reviewer"), [["vm-retry", views[0]!.skills[0]!.file, "vm-agent"]], "named by the request; the shadowed code-review is not required");
+    assert.deepEqual(required("planner"), []);
+
+    const prompt = systemPromptFor("coder", { worktree: path.resolve("/w"), branch: "b", taskBranch: "t", baseSha: "d".repeat(40) }, [], { related: views });
+    assert.match(prompt, new RegExp(`\\n## Related repository: vm-agent\\n\\nThe task concerns this repository besides its own: the request names it\\. It is the user's checkout at \`${literal(folders.vm!)}\` \\(commit aaaaaaaaaa\\)\\. Read it where your work needs it \\(the view, grep and glob tools work there\\); you change only your working directory\\.`));
+    assert.match(prompt, new RegExp(`\\n  - \`code-review\` - code-review rules \\(another skill has this name here: read \`${literal(views[0]!.skills[1]!.file)}\` with the view tool instead\\)\\n`));
+    assert.doesNotMatch(systemPromptFor("code-reviewer", { worktree: path.resolve("/w"), branch: null, taskBranch: "t", baseSha: "d".repeat(40) }, [], { related: views }), /you change only/);
   });
 });
 

@@ -25,6 +25,7 @@ import {
   githubPullRequest,
   hang,
   loadSkill,
+  registerRepo,
   steps,
   submitFinal,
   submitFindings,
@@ -951,11 +952,15 @@ describe("auto tasks: the manager assigns code reviews to the reviewers", () => 
     );
     try {
       pullRequestOnOrigin(h);
-      const created = await h.runner.submit({ description: "Review PR #7 and fix anything risky you find", kind: "auto", repoId: "sample" });
+      const vmAgent = registerRepo(h, "vm-agent", { "AGENTS.md": "# VM agent rules\n" });
+      const created = await h.runner.submit({ description: "Review PR #7 against the vm-agent API and fix anything risky you find", kind: "auto", repoId: "sample" });
       await h.runner.idle();
       const task = h.store.getTask(created.id)!;
       assert.equal(task.status, "completed", String(task.error));
       assert.equal(h.driver.specsFor("planner").length, 1);
+      // The reviewed change's context replaces the task's; the repositories the request names stay with it.
+      assert.deepEqual(task.context?.related?.map((related) => related.repoId), ["vm-agent"]);
+      assert.deepEqual(h.driver.specsFor("lead-reviewer")[0]?.readRoots, [vmAgent]);
       assert.deepEqual(task.plan?.review, { target: "PR 7", instructions: "Focus on error handling" });
       assert.equal(task.plan?.direct, undefined);
       assert.deepEqual((task.agents ?? []).map((agent) => agent.role).sort(), ["lead-reviewer", "peer-reviewer", "planner"]);

@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { PlanSubmissionInput, ReviewSubmissionInput, TestRunSubmissionInput, UnitTestsInput, WorkSubmissionInput } from "../agents/driver.ts";
 import { splitCommandText, tokenize } from "../agents/policy.ts";
+import { MAX_RELATED_REPOS } from "../context.ts";
 import { parseReviewTarget } from "../review/target.ts";
 import { FAILURE_CATEGORIES, SEVERITIES, STAGE_ORDER, type FailureCategory, type Severity, type StageKind, type TestStatus, type UnrelatedFailure, type Verdict } from "../types.ts";
 import { errorMessage, truncate } from "../util.ts";
@@ -475,6 +476,31 @@ export function normalizePlanSkills(value: unknown, keys: readonly string[], kno
 function nonEmpty(skills: Record<string, string[]>): Partial<Record<StageKind, string[]>> | undefined {
   const entries = Object.entries(skills).filter(([, names]) => names.length);
   return entries.length ? (Object.fromEntries(entries) as Partial<Record<StageKind, string[]>>) : undefined;
+}
+
+/**
+ * The planner's `related_repos`: the other registered repositories (`candidates`) the request concerns, by name or id
+ * (case-insensitive), as ids. The task's own repository (`ownId`) is left out; an unknown name goes back to the planner.
+ */
+export function normalizeRelatedRepos(value: unknown, candidates: readonly { id: string; name: string }[], ownId?: string): string[] {
+  if (value === undefined || value === null || value === "") return [];
+  const items = Array.isArray(value) ? value : typeof value === "string" ? value.split(/[,\n]+/) : null;
+  if (!items) throw new Error("`related_repos` must be a list of repository names from \"Other repositories in the hub\".");
+  const ids: string[] = [];
+  for (const item of items) {
+    const name = String(item ?? "").trim().replace(/^`+|`+$/g, "").trim();
+    if (!name || name.toLowerCase() === ownId?.toLowerCase()) continue;
+    const repo = candidates.find((candidate) => candidate.name.toLowerCase() === name.toLowerCase() || candidate.id.toLowerCase() === name.toLowerCase());
+    if (!repo) {
+      throw new Error(
+        candidates.length
+          ? `related_repos: '${truncate(name, 80)}' is not one of the other repositories registered in the hub (${candidates.map((candidate) => candidate.name).join(", ")}). Name them as listed, or leave \`related_repos\` out.`
+          : "related_repos: no other repository is registered in the hub. Leave `related_repos` out.",
+      );
+    }
+    if (repo.id !== ownId && !ids.includes(repo.id)) ids.push(repo.id);
+  }
+  return ids.slice(0, MAX_RELATED_REPOS);
 }
 
 /** The stage a planner means by a name ("code", "tests", "docs"...), if any. */
