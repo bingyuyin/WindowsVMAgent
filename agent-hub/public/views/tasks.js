@@ -106,6 +106,8 @@ export function tasksView(root) {
   const list = h("div", { class: "task-list" });
   const parallel = parallelControl();
   const load = h("span", { class: "muted small" });
+  /** Task id → its card, reused until the task changes. */
+  const cards = new Map();
   let sortId = loadSort();
   const search = h("input", {
     class: "input task-search",
@@ -118,7 +120,7 @@ export function tasksView(root) {
     spellcheck: "false",
     oninput: () => {
       currentQuery = search.value;
-      render();
+      schedule();
     },
     onkeydown: (event) => {
       if (event.key !== "Escape") return;
@@ -236,6 +238,7 @@ export function tasksView(root) {
     }
     const filter = FILTERS.find((candidate) => candidate.id === currentFilter) ?? FILTERS[0];
     const visible = found.filter(filter.test).sort((SORTS.find((sort) => sort.id === sortId) ?? SORTS[0]).compare);
+    for (const id of cards.keys()) if (!state.tasks.has(id)) cards.delete(id);
     if (!visible.length) {
       setContent(
         list,
@@ -250,23 +253,59 @@ export function tasksView(root) {
       );
       return;
     }
-    setContent(list, visible.map(taskCard));
+    syncChildren(list, visible.map(cardFor));
+  }
+
+  /** A task's card, made again only when the task changed or its "updated" time reads differently. */
+  function cardFor(task) {
+    const updated = relTime(task.updatedAt);
+    const cached = cards.get(task.id);
+    if (cached?.task === task && cached.updated === updated) return cached.element;
+    const element = taskCard(task, updated);
+    cards.set(task.id, { task, updated, element });
+    return element;
+  }
+
+  // Typing a search and live updates (each running task, every second) draw the list at most once per frame.
+  let frame = 0;
+  function schedule() {
+    if (!frame) {
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        render();
+      });
+    }
   }
 
   const unsubscribe = subscribe((kind) => {
-    if (kind === "tasks" || kind === "repos") render();
+    if (kind === "tasks" || kind === "repos") schedule();
     if (kind === "settings") parallel.update();
   });
-  const ticker = setInterval(render, 30_000);
+  const ticker = setInterval(schedule, 30_000);
   render();
   return () => {
     unsubscribe();
     clearInterval(ticker);
+    cancelAnimationFrame(frame);
     document.removeEventListener("keydown", onKey);
   };
 }
 
-function taskCard(task) {
+/**
+ * Makes `list` hold exactly `elements`, in this order, moving only what has to move: rebuilding a list of hundreds of
+ * task cards on every keystroke of a search made typing lag.
+ */
+function syncChildren(list, elements) {
+  const wanted = new Set(elements);
+  for (const child of [...list.children]) if (!wanted.has(child)) child.remove();
+  let next = list.firstElementChild;
+  for (const element of elements) {
+    if (element === next) next = next.nextElementSibling;
+    else list.insertBefore(element, next);
+  }
+}
+
+function taskCard(task, updated = relTime(task.updatedAt)) {
   const status = statusInfo(task);
   const running = task.status === "running" || task.status === "needs-input";
   const budget = task.roundsBudget ?? task.maxRounds;
@@ -301,7 +340,7 @@ function taskCard(task) {
       running && task.currentRound
         ? h("div", { class: "phase" }, `${phaseLabel(task.currentStage, task.phase)} · round ${task.currentRound}/${task.currentRound > budget ? task.currentRound : budget}`)
         : null,
-      h("div", { class: "muted small" }, relTime(task.updatedAt)),
+      h("div", { class: "muted small" }, updated),
     ),
   );
 }

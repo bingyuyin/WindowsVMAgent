@@ -27,6 +27,7 @@ import {
   STAGE_LABELS,
   statusInfo,
   toast,
+  watchUserToggles,
   worksDetached,
 } from "../lib/dom.js";
 import { renderDiff, renderMarkdown } from "../lib/markdown.js";
@@ -206,6 +207,11 @@ function skillChip(name, loaded, required, repo) {
     repo ? h("span", { class: "skill-repo" }, ` · ${repo}`) : null,
   );
 }
+/**
+ * The Timeline tab shows the latest this many events, and as many more each time the user asks for earlier ones: a long
+ * run has tens of thousands, and a page holding them all is slow to lay out.
+ */
+const TIMELINE_WINDOW = 500;
 const EVENT_ICONS = {
   status: "●",
   phase: "▸",
@@ -280,6 +286,18 @@ export function taskDetailView(root, { params }) {
   const toolRows = new Map();
   const toolStatus = new Map();
   const live = { role: null, messageId: null, text: "" };
+  /**
+   * What changed since the page last showed live updates. They arrive many times a second (streamed text, tool calls,
+   * activity, the task itself): the page shows them once per frame and reads the layout at most once per frame, which
+   * keeps a page with a long history quick to type in.
+   */
+  const changes = { task: false, activity: false, stream: false, tools: false, rows: [] };
+  let frame = 0;
+  // The Timeline tab shows its latest events; `timelineFrom` is the first event it shows (earlier ones on request).
+  let timelineFrom = 0;
+  // The page keeps the end of the timeline in view while the user is there.
+  let followTimeline = false;
+  let autoScrollY = -1;
   // Push / pull request state: what the remote supports (GET /pull-request) and in-flight actions.
   let remoteInfo = null;
   let remoteInfoKey = null;
@@ -333,6 +351,8 @@ export function taskDetailView(root, { params }) {
   const tabsBar = h("div", { class: "tabs", role: "tablist" });
   const tabBody = h("div", { class: "tab-body" });
   const timelineList = h("div", { class: "timeline" });
+  const timelineEarlierButton = h("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: showEarlierEvents });
+  const timelineEarlier = h("div", { class: "timeline-earlier", hidden: true }, timelineEarlierButton);
 
   root.append(
     h("a", { class: "back", href: "#/tasks" }, "← Tasks"),
@@ -366,6 +386,22 @@ export function taskDetailView(root, { params }) {
     if (Number.isFinite(height)) docFrame.height = String(Math.min(Math.max(Math.ceil(height) + 4, 320), 40000));
   };
   window.addEventListener("message", onFrameMessage);
+  // The user's scrolling decides whether the page keeps the end of the timeline in view: back at the end, it does again.
+  // A scroll that ends where the page last scrolled to by itself is the page's own, also if the page grew since.
+  const onWindowScroll = () => {
+    if (activeTab !== "timeline") return;
+    const own = Math.abs(window.scrollY - autoScrollY) <= 1;
+    if (own && followTimeline) return;
+    if (atPageEnd()) followTimeline = true;
+    else if (!own) followTimeline = false;
+  };
+  window.addEventListener("scroll", onWindowScroll, { passive: true });
+  // A message the user opens to read stops the page from following, unless the end is still in view.
+  watchUserToggles(
+    timelineList,
+    () => (followTimeline = false),
+    () => (followTimeline = activeTab === "timeline" && atPageEnd()),
+  );
 
   async function load() {
     try {
@@ -396,7 +432,8 @@ export function taskDetailView(root, { params }) {
     switch (message.type) {
       case "task":
         task = message.task;
-        renderAll();
+        changes.task = true;
+        schedule();
         break;
       case "event":
         acceptEvent(message.event, true);
@@ -408,15 +445,14 @@ export function taskDetailView(root, { params }) {
         }
         live.role = message.role;
         live.text = (live.text + message.text).slice(-12_000);
-        streamRole.textContent = `· ${ROLE_LABELS[message.role] ?? message.role}`;
-        streamPre.textContent = live.text;
-        streamPre.scrollTop = streamPre.scrollHeight;
+        changes.stream = true;
+        schedule();
         break;
       case "activity":
         if (task) {
           task.activity = message.activity;
-          renderLiveHead();
-          renderHero();
+          changes.activity = true;
+          schedule();
         }
         break;
     }
@@ -432,12 +468,54 @@ export function taskDetailView(root, { params }) {
       updateToolRow(event.data?.toolCallId);
     }
     if (!isLive) return;
-    if (event.type === "tool.start" || event.type === "tool.done") renderLiveTools();
-    if (activeTab === "timeline" && event.type !== "tool.done" && (showTools || event.type !== "tool.start")) {
-      const atBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
-      timelineList.append(eventRow(event));
-      if (atBottom) window.scrollTo({ top: document.body.scrollHeight });
+    if (event.type === "tool.start" || event.type === "tool.done") changes.tools = true;
+    if (activeTab === "timeline" && signatures.timelineRendered && shownInTimeline(event)) changes.rows.push(event);
+    schedule();
+  }
+
+  function schedule() {
+    if (!frame && !disposed) frame = requestAnimationFrame(flush);
+  }
+
+  /** Shows the live updates that came in since the last frame. */
+  function flush() {
+    frame = 0;
+    if (!task) return;
+    // First, while the rest of the page is still laid out: the streamed text box is then laid out on its own.
+    if (changes.stream) {
+      changes.stream = false;
+      streamRole.textContent = live.role ? `· ${ROLE_LABELS[live.role] ?? live.role}` : "";
+      streamPre.textContent = live.text;
+      streamPre.scrollTop = streamPre.scrollHeight;
     }
+    // The page grew: the end of the timeline moved down.
+    let grew = false;
+    if (changes.task) {
+      changes.task = changes.activity = changes.tools = false;
+      renderAll();
+      grew = true;
+    }
+    if (changes.activity) {
+      changes.activity = false;
+      renderLiveHead();
+      renderHero();
+    }
+    if (changes.tools) {
+      changes.tools = false;
+      renderLiveTools();
+    }
+    if (changes.rows.length) {
+      appendTimelineRows(changes.rows.splice(0));
+      grew = true;
+    }
+    if (grew && followTimeline && activeTab === "timeline") {
+      window.scrollTo({ top: document.documentElement.scrollHeight });
+      autoScrollY = window.scrollY;
+    }
+  }
+
+  function atPageEnd() {
+    return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 80;
   }
 
   // ---- rendering --------------------------------------------------------------------------
@@ -1748,7 +1826,9 @@ export function taskDetailView(root, { params }) {
 
   function renderLiveTools() {
     if (liveBox.hidden) return;
-    const recent = events.filter((event) => event.type === "tool.start").slice(-8).reverse();
+    // From the end: a long run has tens of thousands of events.
+    const recent = [];
+    for (let index = events.length - 1; index >= 0 && recent.length < 8; index--) if (events[index].type === "tool.start") recent.push(events[index]);
     setContent(
       liveTools,
       recent.length
@@ -3031,6 +3111,8 @@ export function taskDetailView(root, { params }) {
   function renderTimeline(force) {
     if (!force && signatures.timelineRendered) return;
     signatures.timelineRendered = true;
+    // The rows waiting for the next frame are among the events shown now.
+    changes.rows.length = 0;
     toolRows.clear();
     const toggle = h("input", {
       type: "checkbox",
@@ -3040,12 +3122,63 @@ export function taskDetailView(root, { params }) {
         renderTimeline(true);
       },
     });
-    setContent(timelineList, events.filter((event) => event.type !== "tool.done" && (showTools || event.type !== "tool.start")).map(eventRow));
+    timelineFrom = timelineStart(events.length, TIMELINE_WINDOW);
+    setContent(timelineList, timelineEarlier, events.slice(timelineFrom).filter(shownInTimeline).map(eventRow));
+    renderTimelineEarlier();
     setContent(
       tabBody,
       h("div", { class: "row between" }, h("span", { class: "muted small" }, `${events.length} events`), h("label", { class: "row small" }, toggle, "Show tool calls")),
       h("div", { class: "card" }, timelineList),
     );
+    followTimeline = atPageEnd();
+  }
+
+  /** The Timeline tab lists messages, submissions and status changes, and tool calls unless the user hides them. */
+  function shownInTimeline(event) {
+    return event.type !== "tool.done" && (showTools || event.type !== "tool.start");
+  }
+
+  /** Where the last `count` events the timeline lists before index `end` start. */
+  function timelineStart(end, count) {
+    let start = end;
+    for (let listed = 0; start > 0 && listed < count; ) if (shownInTimeline(events[--start])) listed++;
+    return start;
+  }
+
+  function renderTimelineEarlier() {
+    let earlier = 0;
+    for (let index = 0; index < timelineFrom; index++) if (shownInTimeline(events[index])) earlier++;
+    timelineEarlier.hidden = earlier === 0;
+    timelineEarlierButton.textContent = `Show earlier events (${earlier})`;
+  }
+
+  /** Adds earlier events at the top of the timeline. */
+  function showEarlierEvents() {
+    const from = timelineStart(timelineFrom, TIMELINE_WINDOW);
+    timelineEarlier.after(...events.slice(from, timelineFrom).filter(shownInTimeline).map(eventRow));
+    timelineFrom = from;
+    renderTimelineEarlier();
+  }
+
+  /** Adds the events that came in live. While the user follows the end, the oldest rows leave the page. */
+  function appendTimelineRows(rows) {
+    // After a long time in the background, most of them would leave again at once: the latest part is shown afresh.
+    if (rows.length > TIMELINE_WINDOW) {
+      const following = followTimeline;
+      renderTimeline(true);
+      followTimeline = following;
+      return;
+    }
+    timelineList.append(...rows.map(eventRow));
+    if (!followTimeline || timelineList.childElementCount - 1 <= 2 * TIMELINE_WINDOW) return;
+    const from = timelineStart(events.length, TIMELINE_WINDOW);
+    for (const event of events.slice(timelineFrom, from)) {
+      if (!shownInTimeline(event)) continue;
+      timelineEarlier.nextElementSibling?.remove();
+      if (event.type === "tool.start") toolRows.delete(event.data?.toolCallId);
+    }
+    timelineFrom = from;
+    renderTimelineEarlier();
   }
 
   function eventRow(event) {
@@ -4198,7 +4331,9 @@ export function taskDetailView(root, { params }) {
     clearInterval(ticker);
     clearInterval(heroTicker);
     clearTimeout(reconnectTimer);
+    cancelAnimationFrame(frame);
     window.removeEventListener("message", onFrameMessage);
+    window.removeEventListener("scroll", onWindowScroll);
     stream?.close();
   };
 }

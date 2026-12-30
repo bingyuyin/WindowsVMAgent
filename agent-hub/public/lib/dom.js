@@ -35,6 +35,36 @@ export function setContent(el, ...children) {
 
 export const spinner = (label) => h("span", { class: "spinner-wrap" }, h("span", { class: "spinner" }), label ? h("span", {}, label) : null);
 
+/**
+ * For pages that keep the end of a list in view while the user is there: opening or closing a <details> changes the
+ * page's height without scrolling it. `pause()` runs when the user clicks a summary in `container` (before the change,
+ * so the page does not scroll meanwhile), `check()` once the change is done. Details the page opens itself (a card
+ * created open) do not count.
+ */
+export function watchUserToggles(container, pause, check) {
+  let toggling = null;
+  container.addEventListener(
+    "click",
+    (event) => {
+      const details = event.target.closest?.("summary")?.parentElement;
+      if (details?.tagName !== "DETAILS") return;
+      toggling = details;
+      pause();
+    },
+    true,
+  );
+  // "toggle" does not bubble.
+  container.addEventListener(
+    "toggle",
+    (event) => {
+      if (event.target !== toggling) return;
+      toggling = null;
+      check();
+    },
+    true,
+  );
+}
+
 export function relTime(iso) {
   if (!iso) return "";
   const seconds = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
@@ -47,8 +77,14 @@ export function relTime(iso) {
   return new Date(iso).toLocaleDateString();
 }
 
+// One formatter for every timestamp: toLocaleTimeString builds a new one per call, which shows on long timelines.
+const CLOCK = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
 export function clock(iso) {
-  return iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+  if (!iso) return "";
+  const date = new Date(iso);
+  // As toLocaleTimeString does (the formatter throws instead).
+  return Number.isNaN(date.getTime()) ? "Invalid Date" : CLOCK.format(date);
 }
 
 export function duration(fromIso, toIso) {

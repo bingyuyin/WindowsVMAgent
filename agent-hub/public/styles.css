@@ -1355,6 +1355,9 @@ details > summary {
   border-left: 3px solid var(--border);
   border-radius: var(--radius);
   transition: border-color 0.12s, transform 0.12s;
+  /* Lists can hold hundreds of cards: skip laying out and painting the ones off screen (about 140px tall). */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 140px;
 }
 .task-card:hover {
   text-decoration: none;
@@ -1735,6 +1738,8 @@ details > summary {
   font: 12.5px/1.55 var(--mono);
   white-space: pre-wrap;
   word-break: break-word;
+  /* It changes many times a second while an agent writes: laid out on its own, not with the rest of the page. */
+  contain: strict;
 }
 .live-tools {
   display: flex;
@@ -1923,6 +1928,15 @@ details > summary {
 .timeline {
   display: flex;
   flex-direction: column;
+}
+.timeline-earlier {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--border-muted);
+}
+.timeline-earlier[hidden] {
+  display: none;
 }
 .ev {
   display: flex;
@@ -3669,6 +3683,21 @@ details > summary {
   gap: 10px;
   padding: 16px 18px;
 }
+/* An open chat's conversation. */
+.chat-log {
+  /* Its size comes from the panel, never from the conversation, so the browser lays the conversation out apart from the
+     rest of the page: without it, every keystroke in the composer laid out the whole conversation again. */
+  contain: strict;
+  /* Only the user and the page itself scroll it: a scroll the browser made would look like the user's (see openChat). */
+  overflow-anchor: none;
+}
+.chat-earlier {
+  display: flex;
+  justify-content: center;
+}
+.chat-earlier[hidden] {
+  display: none;
+}
 .chat-empty {
   margin: auto;
   max-width: 520px;
@@ -3947,6 +3976,11 @@ details > summary {
   }
   .chat-main {
     min-height: 75vh;
+  }
+  /* The panel's height follows the page here: the conversation still scrolls in its own box, kept readable when the
+     window is short. */
+  .chat-log {
+    min-height: min(260px, 50vh);
   }
   .chat-setup {
     grid-template-columns: 1fr;

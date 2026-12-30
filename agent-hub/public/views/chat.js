@@ -1,5 +1,5 @@
 import { del, get, patch, post } from "../lib/api.js";
-import { chip, compactNumber, confirmDialog, h, relTime, setContent, spinner, toast } from "../lib/dom.js";
+import { chip, compactNumber, confirmDialog, h, relTime, setContent, spinner, toast, watchUserToggles } from "../lib/dom.js";
 import { renderDiff, renderMarkdown } from "../lib/markdown.js";
 import { dropChat, state, subscribe, upsertChat } from "../lib/store.js";
 import { taskPicker } from "../lib/taskPicker.js";
@@ -51,17 +51,21 @@ export function chatView(root, { params }) {
       main,
     ),
   );
+  // Chats change many times a second while an agent works: the list is drawn once per frame.
+  let listFrame = 0;
   const unsubscribe = subscribe((kind) => {
-    if (kind === "chats") renderList();
+    if (kind === "chats" && !listFrame) listFrame = requestAnimationFrame(renderList);
   });
   renderList();
   const closeConversation = chatId ? openChat(main, chatId) : newChat(main, taskId);
   return () => {
+    cancelAnimationFrame(listFrame);
     unsubscribe();
     closeConversation();
   };
 
   function renderList() {
+    listFrame = 0;
     const chats = [...state.chats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     setContent(
       list,
@@ -88,6 +92,11 @@ export function chatView(root, { params }) {
 /** Chats about the chosen task that a new chat offers to continue (the list on the left has them all). */
 const TASK_CHATS_SHOWN = 4;
 const NEW_CHAT_PLACEHOLDER = "Ask Copilot anything… (Enter to send, Shift+Enter for a new line)";
+/**
+ * How many items of a conversation (messages, tool calls, approvals) the page shows at first, and adds each time the
+ * user asks for earlier ones. A page holding thousands of them took up to a second to lay out after each keystroke.
+ */
+const CHAT_WINDOW = 150;
 
 /**
  * A chat that has not started yet: workspace, access, task and model, then the first message. `taskId`: the task it
@@ -280,12 +289,34 @@ function openChat(main, chatId) {
   let closed = false;
   /** The task title the header shows. */
   let shownTaskTitle = null;
-  /** The element of each item, and of each answer still streaming (by message id). */
+  /** The element of each item shown, and of each answer still streaming (by message id). */
   const elements = new Map();
   const streams = new Map();
+  /** The first item the page shows: earlier ones join the page when the user asks for them. */
+  let firstShown = 0;
+  /** The page keeps the end of the conversation in view until the user scrolls away from it. */
+  let following = true;
+  /** Where the page last scrolled to by itself: that scroll is not the user's. */
+  let autoScrollTop = -1;
+  /**
+   * The page changes at most once per frame: the answers streamed since the last frame, then the scroll to the end.
+   * Reading the layout after each change instead laid out the whole conversation many times a second.
+   */
+  let frame = 0;
+  const changedStreams = new Set();
+  /** When the answers streaming may be shown again (see flush). */
+  let streamsDueAt = 0;
   const title = h("h1", { class: "chat-title ellipsis" });
   const meta = h("div", { class: "row wrap chat-meta" });
-  const messages = h("div", { class: "chat-messages", role: "log", "aria-live": "polite" }, spinner("Loading the chat…"));
+  const earlierButton = h("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: showEarlier });
+  const earlier = h("div", { class: "chat-earlier", hidden: true }, earlierButton);
+  const messages = h("div", { class: "chat-messages chat-log", role: "log", "aria-live": "polite", onscroll: onScroll }, spinner("Loading the chat…"));
+  // A diff the user opens to read stops the page from following, unless the end is still in view.
+  watchUserToggles(
+    messages,
+    () => (following = false),
+    () => (following = atEnd()),
+  );
   const working = h("div", { class: "chat-working" });
   const text = composerInput("Message the agent… (Enter to send, Shift+Enter for a new line)");
   const modelSelect = h("select", { class: "input input-sm", "aria-label": "Model", title: "Model (from the next message)", onchange: () => update({ model: modelSelect.value }) });
@@ -365,7 +396,7 @@ function openChat(main, chatId) {
     source.close();
     unsubscribe();
     picker.close();
-    for (const stream of streams.values()) cancelAnimationFrame(stream.frame);
+    cancelAnimationFrame(frame);
   }
 
   function gone(message) {
@@ -373,21 +404,89 @@ function openChat(main, chatId) {
     setContent(main, h("div", { class: "chat-empty" }, h("p", {}, message), h("a", { class: "btn", href: "#/chat" }, "Start a new chat")));
   }
 
-  /** The whole chat (when the stream connects or reconnects). */
+  /** The whole chat (when the stream connects or reconnects): the latest part of its conversation. */
   function load(full, streaming) {
     chat = full;
     elements.clear();
-    for (const stream of streams.values()) cancelAnimationFrame(stream.frame);
     streams.clear();
-    setContent(messages, full.items.map((item) => track(item, renderItem(item))), working);
+    changedStreams.clear();
+    firstShown = Math.max(0, full.items.length - CHAT_WINDOW);
+    setContent(messages, earlier, full.items.slice(firstShown).map((item) => track(item, renderItem(item))), working);
+    renderEarlier();
     for (const [messageId, textSoFar] of Object.entries(streaming ?? {})) onDelta(messageId, textSoFar);
     renderMeta();
-    messages.scrollTop = messages.scrollHeight;
+    following = true;
+    schedule();
   }
 
   function track(item, element) {
     elements.set(item.id, element);
     return element;
+  }
+
+  function renderEarlier() {
+    earlier.hidden = firstShown === 0;
+    earlierButton.textContent = `Show earlier (${firstShown})`;
+    earlierButton.title = `The page shows the latest part of this conversation; ${firstShown} earlier messages and tool calls are not shown.`;
+  }
+
+  /** Adds the part of the conversation before what the page shows, keeping in view what the user was looking at. */
+  function showEarlier() {
+    if (!chat || !firstShown) return;
+    const from = Math.max(0, firstShown - CHAT_WINDOW);
+    const fromBottom = messages.scrollHeight - messages.scrollTop;
+    earlier.after(...chat.items.slice(from, firstShown).map((item) => track(item, renderItem(item))));
+    firstShown = from;
+    renderEarlier();
+    messages.scrollTop = messages.scrollHeight - fromBottom;
+  }
+
+  /** While the page follows a long conversation, what is far above leaves it (Show earlier brings it back). */
+  function trim() {
+    if (chat.items.length - firstShown <= 2 * CHAT_WINDOW) return;
+    const to = chat.items.length - CHAT_WINDOW;
+    for (const item of chat.items.slice(firstShown, to)) {
+      elements.get(item.id)?.remove();
+      elements.delete(item.id);
+    }
+    firstShown = to;
+    renderEarlier();
+  }
+
+  function onScroll() {
+    // The user's scrolling decides whether the page follows: back at the end, it does again. A scroll that ends where
+    // the page last scrolled to by itself is the page's own, also if the conversation grew since.
+    const own = Math.abs(messages.scrollTop - autoScrollTop) <= 1;
+    if (own && following) return;
+    if (atEnd()) following = true;
+    else if (!own) following = false;
+  }
+
+  function atEnd() {
+    return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80;
+  }
+
+  function schedule() {
+    if (!frame && !closed) frame = requestAnimationFrame(flush);
+  }
+
+  function flush() {
+    frame = 0;
+    const started = performance.now();
+    // A long answer takes long to show again: it is shown at most a third of the time, so typing stays quick meanwhile.
+    const showStreams = changedStreams.size > 0 && started >= streamsDueAt;
+    if (showStreams) {
+      for (const stream of changedStreams) setContent(stream.body, renderMarkdown(stream.text));
+      changedStreams.clear();
+    }
+    if (following) {
+      // Trimmed right before the page scrolls to the end, so no scroll in between looks like the user's.
+      if (chat) trim();
+      messages.scrollTop = messages.scrollHeight;
+      autoScrollTop = messages.scrollTop;
+    }
+    if (showStreams) streamsDueAt = performance.now() + 2 * (performance.now() - started);
+    if (changedStreams.size) schedule();
   }
 
   function applyMeta(summary) {
@@ -432,6 +531,8 @@ function openChat(main, chatId) {
     stopButton.hidden = !running;
     working.hidden = !running;
     setContent(working, running ? spinner(chat.activity || "Thinking…") : null);
+    // The "working" line ends the conversation: keep it in view too.
+    schedule();
   }
 
   /** What the user allowed for the rest of the chat, with a button to be asked again (`revoke`: the change that does it). */
@@ -463,46 +564,37 @@ function openChat(main, chatId) {
   }
 
   function upsertItem(item) {
-    const stick = nearBottom();
     const index = chat.items.findIndex((candidate) => candidate.id === item.id);
     if (index >= 0) chat.items[index] = item;
     else chat.items.push(item);
-    const element = renderItem(item);
     const existing = elements.get(item.id);
     const stream = item.messageId ? streams.get(item.messageId) : null;
+    // An earlier item the page does not show: only its record changes.
+    if (!existing && !stream && index >= 0 && index < firstShown) return;
+    const element = renderItem(item);
     if (existing) existing.replaceWith(element);
     else if (stream) stream.element.replaceWith(element);
     else messages.insertBefore(element, working);
     if (stream) {
-      cancelAnimationFrame(stream.frame);
       streams.delete(item.messageId);
+      changedStreams.delete(stream);
     }
     elements.set(item.id, element);
-    if (stick) messages.scrollTop = messages.scrollHeight;
+    schedule();
   }
 
-  /** Text of an answer as it streams (rendered at most once per frame). */
+  /** Text of an answer as it streams (shown with the page's next frame). */
   function onDelta(messageId, delta) {
     let stream = streams.get(messageId);
     if (!stream) {
       const body = h("div", { class: "chat-bubble" });
-      stream = { element: h("div", { class: "chat-msg chat-assistant streaming" }, body), body, text: "", frame: 0 };
+      stream = { element: h("div", { class: "chat-msg chat-assistant streaming" }, body), body, text: "" };
       streams.set(messageId, stream);
       messages.insertBefore(stream.element, working);
     }
     stream.text += delta;
-    if (stream.frame) return;
-    const current = stream;
-    current.frame = requestAnimationFrame(() => {
-      current.frame = 0;
-      const stick = nearBottom();
-      setContent(current.body, renderMarkdown(current.text));
-      if (stick) messages.scrollTop = messages.scrollHeight;
-    });
-  }
-
-  function nearBottom() {
-    return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80;
+    changedStreams.add(stream);
+    schedule();
   }
 
   function renderItem(item) {
@@ -580,6 +672,9 @@ function openChat(main, chatId) {
     try {
       await post(`${url}/messages`, { text: message });
       text.value = "";
+      // The user wants to see their message and the answer to it.
+      following = true;
+      schedule();
     } catch (error) {
       toast(error.message, "error");
     } finally {

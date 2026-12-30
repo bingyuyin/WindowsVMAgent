@@ -210,6 +210,10 @@ their prompts, new commits, and a pull request opened later. A task that has not
 branch named after it. The task's branch, the documents it already started and an open pull request keep
 their names. The timeline and the manager's log record the rename.
 
+The **Timeline** tab lists the task's latest 500 events (messages, submissions, status changes and, unless
+you hide them, tool calls); **Show earlier events** adds 500 more. While you are at its end, it follows
+new events; scroll up and it stays where you are.
+
 To ask about the task - why it failed, what the reviewers said, what changed - use **💬 Chat about this
 task** next to its actions: it opens a [live chat](#live-chat) whose agent answers from the task.
 
@@ -314,6 +318,9 @@ to think something through.
   wrote so far stays, and nothing the agent asks for after Stop goes ahead, even in a chat that allows
   everything. A message stopped before it reached the agent (while its session opens or the task's
   material is prepared) is not sent.
+- **Long chats**: the page shows the latest 150 messages and tool calls; **Show earlier** at the top adds
+  150 more, keeping your place. While you are at the end, the page follows the conversation; scroll up to
+  read and it stays where you are until you scroll back down or send a message.
 - **Model, access and task context** can change at any time. A new model or task applies from the next
   message; a new access applies at once, also to the answer in progress (switching to Allow everything
   allows the requests waiting for you too). The agent is told about a new access or a removed task with
